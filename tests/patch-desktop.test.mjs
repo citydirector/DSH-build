@@ -361,6 +361,31 @@ test('computer-use 补丁：asarUnpack 锚点缺失时必须报错', () => {
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
+test('computer-use 补丁：asarUnpack 认得上游两种数组首行，幂等，重复命中报错', () => {
+  const tail = "'**/spawn-helper', '**/@vscode/ripgrep-*/bin/rg',"
+  const shapes = {
+    '数组以通配项开头': "  const unpack = ['**/*.{node,dylib,dll,so,exe}', '**/*.so.*', " + tail,
+    '通配项前插了别的条目': "  const unpack = [`${receiverBase}.json`, '**/*.{node,dylib,dll,so,exe}', '**/*.so.*', " + tail,
+  }
+  const root = mkdtempSync(join(tmpdir(), 'dsh-desktop-cua-unpack-'))
+  try {
+    const path = join(root, 'apps/desktop/scripts/electron-builder-config.mjs')
+    mkdirSync(dirname(path), { recursive: true })
+    for (const [name, line] of Object.entries(shapes)) {
+      writeFileSync(path, line + '\n    `**/libreoffice/**/*`]\n')
+      assert.equal(patchAsarUnpack(root).changed, true, name)
+      const patched = readFileSync(path, 'utf8')
+      assert.ok(patched.startsWith(line + "\n    '**/@trycua/**', '**/@ubjs/**', '**/native/bin/**',\n"), name)
+      assert.equal(patchAsarUnpack(root).changed, false, name + '：第二次必须无改动')
+      assert.equal(readFileSync(path, 'utf8'), patched, name)
+    }
+    const twice = shapes['数组以通配项开头'] + '\n' + shapes['通配项前插了别的条目'] + '\n'
+    writeFileSync(path, twice)
+    assert.throws(() => patchAsarUnpack(root), /asarUnpack 锚点.*found 2/)
+    assert.equal(readFileSync(path, 'utf8'), twice, '报错时不能写入')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
 test('computer-use 补丁：CLI 端到端跑得通（曾经函数改了、CLI 还按数组打印而崩）', () => {
   // 复用与上面同形的 fixture：只要 CLI 能跑完并报出两份清单即可。
   const root = mkdtempSync(join(tmpdir(), 'dsh-desktop-cua-cli-'))

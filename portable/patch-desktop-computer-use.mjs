@@ -21,6 +21,7 @@
 import { existsSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
 
 import { basename, dirname, join, relative } from 'node:path'
+import { applyEditsToText } from './lib/apply-edits.mjs'
 
 /** 依赖要声明进的三份清单（见文件头第 1 条）。 */
 const MANIFESTS = [
@@ -31,8 +32,9 @@ const MANIFESTS = [
 const PROVIDER_DIR = 'packages/experimental/computer-use-cua-driver-native'
 /** 上游 Builder 配置（asarUnpack 数组在里面）。 */
 const BUILDER_CONFIG = 'apps/desktop/scripts/electron-builder-config.mjs'
-/** asarUnpack 数组的首行 —— 插入锚点。 */
-const UNPACK_ANCHOR = "  const unpack = ['**/*.{node,dylib,dll,so,exe}', '**/*.so.*', '**/spawn-helper', '**/@vscode/ripgrep-*/bin/rg',"
+/** asarUnpack 数组首行的行尾 —— 插入锚点。只认行尾：上游会在数组开头加条目（如帧转发的
+ *  `${receiverBase}.json`），整行匹配会随之失配。插在这个逗号之后，同一行后面再多出条目也仍是合法数组。 */
+const UNPACK_ANCHOR = "'**/spawn-helper', '**/@vscode/ripgrep-*/bin/rg',"
 /** 要补进去的解包模式：@ubjs 必须解出来（打包后要在那份真实文件上补原生库路径映射）；
  *  @trycua 一并解出，让 SDK 的 JS 与清单也落在真实路径上。原生的 .dll/.node 由上游按文件类型解包。
  *  native/bin 是新链 helper 的完整 .NET 发布目录：上游 nativeExecutablePath 会读
@@ -306,10 +308,9 @@ export function patchAsarUnpack(root) {
   const path = join(root, BUILDER_CONFIG)
   const source = readFileSync(path, 'utf8')
   if (UNPACK_MARKS.every((mark) => source.includes(mark))) return { changed: false, path }
-  if (!source.includes(UNPACK_ANCHOR)) {
-    throw new Error(`patch-desktop-computer-use: ${BUILDER_CONFIG} 里找不到 asarUnpack 锚点，上游改了结构？`)
-  }
-  writeFileSync(path, source.replace(UNPACK_ANCHOR, UNPACK_ANCHOR + '\n' + UNPACK_PATTERNS))
+  const edit = { name: 'asarUnpack 锚点（上游改了结构？）', from: UNPACK_ANCHOR, to: UNPACK_ANCHOR + '\n' + UNPACK_PATTERNS }
+  const { text } = applyEditsToText(source, [edit], 'patch-desktop-computer-use', BUILDER_CONFIG)
+  writeFileSync(path, text)
   return { changed: true, path }
 }
 
