@@ -69,7 +69,10 @@ try {
 } finally {
   $zip.Dispose()
 }
-foreach ($required in @('cua-helper.json', 'dsh-cua-windows.exe', 'dsh-cua-windows.dll', 'dsh-cua-windows.deps.json', 'dsh-cua-windows.runtimeconfig.json')) {
+# 必需文件按清单的 runtime 走（上游 512a58b 起 helper 是 net48，没有 dll/deps.json/runtimeconfig.json）；
+# 旧清单没有 requiredFiles，按 netcore 的四件套处理。
+$requiredFiles = if ($manifest.requiredFiles) { @($manifest.requiredFiles) } else { @('dsh-cua-windows.exe', 'dsh-cua-windows.dll', 'dsh-cua-windows.deps.json', 'dsh-cua-windows.runtimeconfig.json') }
+foreach ($required in @('cua-helper.json') + $requiredFiles) {
   if ($names -notcontains $required) { throw "helper zip 根目录缺少 $required（安装态会照样起不来）" }
 }
 if ($names -notcontains $manifest.executable) { throw "helper zip 缺少清单声明的 executable $($manifest.executable)" }

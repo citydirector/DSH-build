@@ -16,6 +16,8 @@ import {
   HELPER_EXECUTABLE,
   MANIFEST_NAME,
   REQUIRED_RUNTIME_FILES,
+  REQUIRED_RUNTIME_FILES_BY_RUNTIME,
+  helperRuntimeFromProject,
   extractTarGz,
   installedExecutablePath,
   installPayload,
@@ -164,10 +166,79 @@ test('verifyPayload：缺 self-contained 运行时文件 → 失败（exe 在也
     rmSync(join(dir, 'dsh-cua-windows.deps.json'))
     assert.ok(manifest.files['dsh-cua-windows.deps.json'])
     writeManifest(dir, { commit: COMMIT, version: '0.2.2-rc.3', sdk: SDK, architecture: 'x64', nativeSource: NATIVE_SOURCE })
-    assert.throws(() => verifyPayload(dir), /缺少 self-contained 运行时文件 dsh-cua-windows\.deps\.json/u)
+    assert.throws(() => verifyPayload(dir), /缺少 netcore 运行时必需文件 dsh-cua-windows\.deps\.json/u)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('netfx（上游 512a58b 起的 net48 helper）：只要 exe，没有 dll/deps.json/runtimeconfig.json 也通过', () => {
+  const dir = workspace()
+  try {
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, HELPER_EXECUTABLE), 'MZ-fake-netfx-helper')
+    writeFileSync(join(dir, 'CuaProtocol.dll'), 'fake protocol dll')
+    writeFileSync(join(dir, 'System.CommandLine.dll'), 'fake dependency')
+    const manifest = writeManifest(dir, { commit: COMMIT, version: '0.2.3-alpha.4', sdk: SDK, architecture: 'x64', nativeSource: NATIVE_SOURCE, runtime: 'netfx' })
+    assert.equal(manifest.runtime, 'netfx')
+    assert.deepEqual(manifest.requiredFiles, [HELPER_EXECUTABLE])
+    assert.equal(verifyPayload(dir, { commit: COMMIT, architecture: 'x64' }).runtime, 'netfx')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('netfx 也不能缺 exe；清单里的 requiredFiles 不许被改小', () => {
+  const dir = workspace()
+  try {
+    makePayload(dir)
+    const path = join(dir, MANIFEST_NAME)
+    const forged = JSON.parse(readFileSync(path, 'utf8'))
+    forged.requiredFiles = [HELPER_EXECUTABLE]
+    writeFileSync(path, JSON.stringify(forged))
+    assert.throws(() => readManifest(dir), /requiredFiles 与 runtime 不符/u)
+    forged.runtime = 'mono'
+    delete forged.requiredFiles
+    writeFileSync(path, JSON.stringify(forged))
+    assert.throws(() => readManifest(dir), /runtime 取值非法：mono/u)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('旧清单（没有 runtime 字段）按 netcore 四件套校验', () => {
+  const dir = workspace()
+  try {
+    makePayload(dir)
+    const path = join(dir, MANIFEST_NAME)
+    const legacy = JSON.parse(readFileSync(path, 'utf8'))
+    delete legacy.runtime
+    delete legacy.requiredFiles
+    writeFileSync(path, JSON.stringify(legacy))
+    assert.ok(verifyPayload(dir))
+    rmSync(join(dir, 'dsh-cua-windows.runtimeconfig.json'))
+    delete legacy.files['dsh-cua-windows.runtimeconfig.json']
+    writeFileSync(path, JSON.stringify(legacy))
+    assert.throws(() => verifyPayload(dir), /缺少 netcore 运行时必需文件 dsh-cua-windows\.runtimeconfig\.json/u)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('helperRuntimeFromProject：net48 → netfx，net10.0(-windows) → netcore，多目标/认不出 → 抛错', () => {
+  assert.equal(helperRuntimeFromProject('<TargetFramework>net48</TargetFramework>'), 'netfx')
+  assert.equal(helperRuntimeFromProject('<TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>'), 'netcore')
+  assert.equal(helperRuntimeFromProject('<TargetFramework> net10.0 </TargetFramework>'), 'netcore')
+  assert.throws(() => helperRuntimeFromProject('<TargetFrameworks>net48;net10.0</TargetFrameworks>'), /多个目标框架/u)
+  assert.throws(() => helperRuntimeFromProject('<TargetFramework>netstandard2.0</TargetFramework>'), /认不出/u)
+  assert.throws(() => helperRuntimeFromProject('<Project />'), /找不到 TargetFramework/u)
+  assert.deepEqual(REQUIRED_RUNTIME_FILES_BY_RUNTIME.netfx, [HELPER_EXECUTABLE])
+})
+
+test('上游 da0d984 的 CuaWindows.csproj 被识别为 netfx', { skip: process.env.UI_LOCATE_UPSTREAM === undefined ? '设 UI_LOCATE_UPSTREAM 指向上游 checkout 再跑' : false }, () => {
+  const csproj = join(process.env.UI_LOCATE_UPSTREAM ?? '', 'packages/experimental/cua-windows/native/entry/CuaWindows.csproj')
+  if (!existsSync(csproj)) return
+  assert.equal(helperRuntimeFromProject(readFileSync(csproj, 'utf8')), 'netfx')
 })
 
 test('verifyPayload：别的上游提交 / 别的架构都拒绝', () => {

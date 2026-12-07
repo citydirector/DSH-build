@@ -40,13 +40,50 @@ export const SUPPORTED_ARCHITECTURES = ['x64', 'arm64']
 export const PROVIDER_PACKAGE = 'packages/experimental/cua-windows'
 export const HELPER_EXECUTABLE = 'dsh-cua-windows.exe'
 
-/** 必须随 payload 一起出现的 self-contained 运行时文件（缺任何一个 = 用户机器上起不来）。 */
-export const REQUIRED_RUNTIME_FILES = [
-  'dsh-cua-windows.exe',
-  'dsh-cua-windows.dll',
-  'dsh-cua-windows.deps.json',
-  'dsh-cua-windows.runtimeconfig.json',
-]
+/**
+ * helper 的运行时形态。上游 512a58b（0.2.3-alpha.4，#9525）把 native helper 从 .NET 10
+ * self-contained 改成了 .NET Framework 4.8（`<TargetFramework>net48</TargetFramework>`）：
+ *   - netcore：self-contained 发布目录，exe 只是 apphost，缺 dll/deps.json/runtimeconfig.json 就起不来；
+ *   - netfx：exe 本身就是程序集，用系统自带的 .NET Framework 运行，不存在那三份文件。
+ * 形态从 CuaWindows.csproj 读出来写进清单（`runtime`），校验按清单走；旧清单没有该字段，按 netcore 处理。
+ */
+export const HELPER_RUNTIMES = ['netcore', 'netfx']
+
+/** 每种形态下必须随 payload 一起出现的文件（缺任何一个 = 用户机器上起不来）。 */
+export const REQUIRED_RUNTIME_FILES_BY_RUNTIME = {
+  netcore: [
+    'dsh-cua-windows.exe',
+    'dsh-cua-windows.dll',
+    'dsh-cua-windows.deps.json',
+    'dsh-cua-windows.runtimeconfig.json',
+  ],
+  netfx: ['dsh-cua-windows.exe'],
+}
+
+/** 兼容旧调用方：netcore 形态的必需文件。 */
+export const REQUIRED_RUNTIME_FILES = REQUIRED_RUNTIME_FILES_BY_RUNTIME.netcore
+
+/**
+ * 从上游 CuaWindows.csproj 的 TargetFramework 判断 helper 形态。
+ * 认不出就抛错：猜错形态会让完整性校验要么误报、要么漏掉缺文件。
+ * @param {string} csprojText
+ * @returns {'netcore' | 'netfx'}
+ */
+export function helperRuntimeFromProject(csprojText) {
+  const match = /<TargetFrameworks?>\s*([^<]+?)\s*<\/TargetFrameworks?>/u.exec(csprojText)
+  if (match === null) throw new Error('cua-helper: CuaWindows.csproj 里找不到 TargetFramework，上游改了工程格式？')
+  const frameworks = match[1].split(';').map((value) => value.trim()).filter(Boolean)
+  if (frameworks.length !== 1) throw new Error(`cua-helper: CuaWindows.csproj 声明了多个目标框架（${frameworks.join(', ')}），不知道该发布哪个`)
+  const [framework] = frameworks
+  if (/^net4\d+$/u.test(framework)) return 'netfx'
+  if (/^net\d+\.\d+(-windows[\d.]*)?$/u.test(framework)) return 'netcore'
+  throw new Error(`cua-helper: 认不出的 TargetFramework：${framework}`)
+}
+
+/** 清单对应形态的必需文件。 */
+export function requiredRuntimeFiles(manifest) {
+  return REQUIRED_RUNTIME_FILES_BY_RUNTIME[manifest?.runtime ?? 'netcore']
+}
 
 /** 签名状态词表，与上游 `.github/workflows/cua-helper-package-windows.yml` 的注释一致。 */
 export const SIGNING_KINDS = ['unsigned', 'authenticode']
@@ -119,6 +156,14 @@ export function readManifest(directory) {
   // 这里跟着它的词表走：写 signed 之类自造值，消费端按上游枚举判断时会静默走错分支。
   if (!SIGNING_KINDS.includes(manifest?.signing)) problems.push(`signing 取值非法：${String(manifest?.signing)}（只接受 ${SIGNING_KINDS.join(' / ')}）`)
   if (manifest?.files === null || typeof manifest?.files !== 'object' || Array.isArray(manifest.files)) problems.push('files 必须是对象')
+  if (manifest?.runtime !== undefined && !HELPER_RUNTIMES.includes(manifest.runtime)) problems.push(`runtime 取值非法：${String(manifest.runtime)}（只接受 ${HELPER_RUNTIMES.join(' / ')}）`)
+  if (manifest?.requiredFiles !== undefined) {
+    const declared = manifest.requiredFiles
+    if (!Array.isArray(declared) || declared.some((rel) => typeof rel !== 'string')) problems.push('requiredFiles 必须是字符串数组')
+    else if (JSON.stringify(declared) !== JSON.stringify(requiredRuntimeFiles(manifest))) {
+      problems.push(`requiredFiles 与 runtime 不符：清单 ${declared.join(', ')}，${manifest.runtime ?? 'netcore'} 应为 ${requiredRuntimeFiles(manifest).join(', ')}`)
+    }
+  }
   if (problems.length > 0) throw new Error(`cua-helper: ${MANIFEST_NAME} 形状不合法：\n  - ` + problems.join('\n  - '))
   return manifest
 }
@@ -267,8 +312,8 @@ export function verifyPayload(directory, expect = {}) {
   }
   if (expected[HELPER_EXECUTABLE] === undefined) throw new Error(`cua-helper: 清单没有登记 ${HELPER_EXECUTABLE}`)
   if (manifest.sha256 !== expected[HELPER_EXECUTABLE]) throw new Error('cua-helper: 清单的 sha256 与 files 里 exe 的摘要不一致')
-  for (const rel of REQUIRED_RUNTIME_FILES) {
-    if (expected[rel] === undefined) throw new Error(`cua-helper: 缺少 self-contained 运行时文件 ${rel}（helper 在用户机器上会起不来）`)
+  for (const rel of requiredRuntimeFiles(manifest)) {
+    if (expected[rel] === undefined) throw new Error(`cua-helper: 缺少 ${manifest.runtime ?? 'netcore'} 运行时必需文件 ${rel}（helper 在用户机器上会起不来）`)
   }
   return manifest
 }
@@ -277,7 +322,8 @@ export function verifyPayload(directory, expect = {}) {
  * 生成 cua-helper.json（files 不含清单自身）。只写元数据，不复制 payload。
  * @returns {object} 写下的清单。
  */
-export function writeManifest(directory, { commit, version, sdk, architecture = DEFAULT_ARCHITECTURE, signing = 'unsigned', nativeSource }) {
+export function writeManifest(directory, { commit, version, sdk, architecture = DEFAULT_ARCHITECTURE, signing = 'unsigned', nativeSource, runtime = 'netcore' }) {
+  if (!HELPER_RUNTIMES.includes(runtime)) throw new Error(`cua-helper: runtime 取值非法：${String(runtime)}`)
   if (!/^[0-9a-f]{40}$/u.test(commit)) throw new Error(`cua-helper: commit 不是 40 位小写十六进制：${commit}`)
   if (typeof sdk !== 'string' || sdk.trim() === '') throw new Error('cua-helper: 缺少 .NET SDK 版本，无法生成 buildKey')
   if (typeof version !== 'string' || version === '') throw new Error('cua-helper: 缺少上游版本号')
@@ -298,6 +344,8 @@ export function writeManifest(directory, { commit, version, sdk, architecture = 
     commit,
     architecture,
     executable: HELPER_EXECUTABLE,
+    runtime,
+    requiredFiles: REQUIRED_RUNTIME_FILES_BY_RUNTIME[runtime],
     sha256: files[HELPER_EXECUTABLE],
     signing,
     nativeSource,
@@ -406,7 +454,7 @@ function run(what, command, args, options = {}) {
 }
 
 /**
- * 构建 payload：locked restore → Protocol.Tests → win-<arch> self-contained publish → 元数据。
+ * 构建 payload：locked restore → Protocol.Tests → win-<arch> publish（netcore 时 self-contained）→ 元数据。
  * 只有 CI 的 Windows job 调它；失败必须响亮（不吞 dotnet 输出）。
  */
 /**
@@ -443,11 +491,15 @@ export function publishHelper({ root, out, commit, architecture = DEFAULT_ARCHIT
   run('dotnet restore --locked-mode', 'dotnet', ['restore', solution, '--locked-mode'], { cwd: upstream })
   run('Protocol.Tests', 'dotnet', ['run', '--project', join(nativeRoot, 'tests', 'Protocol.Tests.csproj'),
     '--configuration', 'Release', '--no-restore'], { cwd: upstream })
-  run('dotnet publish', 'dotnet', ['publish', join(nativeRoot, 'entry', 'CuaWindows.csproj'),
-    '--configuration', 'Release', '--runtime', `win-${architecture}`, '--self-contained', 'true',
+  const project = join(nativeRoot, 'entry', 'CuaWindows.csproj')
+  const runtime = helperRuntimeFromProject(readFileSync(project, 'utf8'))
+  // .NET Framework 没有 self-contained 发布：exe 跑在系统自带的 4.8 上（上游 512a58b）。
+  const selfContained = runtime === 'netcore' ? ['--self-contained', 'true'] : []
+  run('dotnet publish', 'dotnet', ['publish', project,
+    '--configuration', 'Release', '--runtime', `win-${architecture}`, ...selfContained,
     '--no-restore', '--output', output], { cwd: upstream })
   if (!existsSync(join(output, HELPER_EXECUTABLE))) throw new Error(`cua-helper: publish 结束但 ${HELPER_EXECUTABLE} 不存在：${output}`)
-  writeManifest(output, { commit, version: upstreamVersion(upstream), sdk, architecture, nativeSource })
+  writeManifest(output, { commit, version: upstreamVersion(upstream), sdk, architecture, nativeSource, runtime })
   return verifyPayload(output, { commit, architecture, nativeSourceDigest: nativeSource.digest })
 }
 
