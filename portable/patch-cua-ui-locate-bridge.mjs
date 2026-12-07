@@ -36,7 +36,7 @@ const FORBIDDEN_FILES = [
 ]
 
 /**
- * 本地注入留下的标识符。每条都经过实测：在干净的 39163dd 上游树上命中数为 0
+ * 本地注入留下的标识符。每条都经过实测：在干净的 39163dd 上游树上命中数为 0，并在 da0d984（0.2.3-alpha.4）上复核
  * （`_skadi_temp/upstream-pristine`），所以任何一次命中都意味着这棵树被改过。
  */
 const FORBIDDEN_MARKERS = [
@@ -50,7 +50,8 @@ const FORBIDDEN_MARKERS = [
   { file: `${WINDOWS}/src/index.ts`, markers: ['deliveryModes', 'BACKGROUND_UNAVAILABLE'] },
   { file: `${WINDOWS}/src/guidance.ts`, markers: ['deliveryMode'] },
   { file: `${NATIVE}/entry/Input.cs`, markers: ['ClickBackground', 'BACKGROUND_UNAVAILABLE'] },
-  { file: `${NATIVE}/entry/Win32.cs`, markers: ['ChildWindowFromPointEx'] },
+  // Win32.cs 的 ChildWindowFromPointEx 不再是本地注入标识：上游 5f11c2a（0.2.3-alpha.4，
+  // feat(cua-windows): add background mouse input）自己声明了同名 P/Invoke，继续拦截会误判干净树。
   { file: `${NATIVE}/entry/DesktopExecutor.cs`, markers: ['deliveryMode'] },
 ]
 

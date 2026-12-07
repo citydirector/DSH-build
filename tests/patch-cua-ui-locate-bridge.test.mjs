@@ -56,10 +56,10 @@ const spawnBlocked = (() => {
   return probe.error?.code === 'EPERM'
 })()
 
-test('真实固定上游：--check 干净，9 个文件全 pristine', { skip: haveUpstream ? false : missingUpstream }, () => {
+test('真实固定上游：--check 干净，8 个文件全 pristine', { skip: haveUpstream ? false : missingUpstream }, () => {
   const { report, problems } = checkUpstream(UPSTREAM)
   assert.deepEqual(problems, [], 'pin 的上游不该有任何本地注入残留')
-  assert.equal(report.length, 9)
+  assert.equal(report.length, 8)
   assert.ok(report.every((line) => line.endsWith(': pristine')), report.join('\n'))
 })
 
@@ -82,10 +82,17 @@ test('注入标识会被指出（逐文件）', { skip: haveUpstream ? false : m
 
 test('缺文件会被指出，而不是当成干净', { skip: haveUpstream ? false : missingUpstream }, (t) => {
   const root = mirror(t)
-  rmSync(join(root, WINDOWS, 'native', 'entry', 'Win32.cs'))
+  rmSync(join(root, WINDOWS, 'native', 'entry', 'Input.cs'))
   const { problems } = checkUpstream(root)
   assert.equal(problems.length, 1)
-  assert.match(problems[0], /Win32\.cs: 文件缺失/u)
+  assert.match(problems[0], /Input\.cs: 文件缺失/u)
+})
+
+test('上游自带的 ChildWindowFromPointEx（5f11c2a 后台鼠标输入）不算本地注入', { skip: haveUpstream ? false : missingUpstream }, (t) => {
+  const root = mirror(t)
+  const file = join(root, WINDOWS, 'native', 'entry', 'Win32.cs')
+  writeFileSync(file, readFileSync(file, 'utf8') + '\n// [DllImport("user32.dll")] internal static extern nint ChildWindowFromPointEx(nint parent, Point point, uint flags);\n')
+  assert.deepEqual(checkUpstream(root).problems, [])
 })
 
 test('审计是只读的：跑两次结果一致、不改任何字节', { skip: haveUpstream ? false : missingUpstream }, (t) => {
