@@ -15,7 +15,7 @@ import { spawnSync } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { patchUbjsFile } from './patch-desktop-computer-use.mjs'
-import { normalizeNativeSource, sourceHelperDirectory, verifyInstalled, verifyPayload } from './cua-helper.mjs'
+import { normalizeNativeSource, sourceHelperDirectory, verifyDesktopHelper, verifyPayload } from './cua-helper.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = resolve(HERE, '..')
@@ -311,8 +311,14 @@ function main() {
   // helper 必须真的进了 asar.unpacked 的 dsh 树：asarUnpack 少了 native/bin 模式，目录会整棵
   // 留在 asar 里（Electron 的 fs 垫片能读，Rust/.NET 侧拿真实路径读不到），而 verify 只看文件名
   // 会放过。这里按上游 nativeExecutablePath 的语义做安装态校验（exe + 全量摘要 + commit）。
-  const installedHelper = verifyInstalled(join(STAGE, 'resources', 'app.asar.unpacked', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-cua-windows'), { commit: TAG, architecture: 'x64' })
-  log('assemble', `helper 已随包：native/bin/win-x64（${Object.keys(installedHelper.files).length} 个文件）`)
+  // 上游 853e0ed004 起，桌面打包会在 Windows 目标上自己重编 helper（package-target.ts 的
+  // windows:cua-helper 步骤），把我们摆进去的 payload 连同 cua-helper.json 整个换掉。
+  // 这时给上游产物补写清单（摘要取自打包前的同一棵原样树），再做同一套全量校验。
+  const { manifest: installedHelper, adopted } = verifyDesktopHelper(
+    join(STAGE, 'resources', 'app.asar.unpacked', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-cua-windows'),
+    { root: SOURCE, commit: TAG, architecture: 'x64', nativeSource },
+  )
+  log('assemble', `helper 已随包：native/bin/win-x64（${Object.keys(installedHelper.files).length} 个文件${adopted ? '，上游打包时自编，已补写清单' : ''}）`)
   log('data', 'ships no data/ (DSH_HOME is created by the app on first run)')
 
   log('7/7', 'archiving')

@@ -18,6 +18,8 @@ import {
   REQUIRED_RUNTIME_FILES,
   REQUIRED_RUNTIME_FILES_BY_RUNTIME,
   helperRuntimeFromProject,
+  upstreamBuildsDesktopHelper,
+  verifyDesktopHelper,
   extractTarGz,
   installedExecutablePath,
   installPayload,
@@ -546,4 +548,57 @@ test('installPayload：来源位于目标目录之内 → 拒绝（否则替换�
   const inner = join(pkg, 'native', 'bin', 'win-x64', 'inner')
   makePayload(inner)
   assert.throws(() => installPayload(inner, pkg, { commit: COMMIT }), /来源位于目标目录之内/u)
+})
+
+/** 造一棵最小上游树：根 package.json、CuaWindows.csproj，可选 package-target.ts 的 windows:cua-helper 步骤。 */
+function fakeUpstream(dir, { buildsHelper }) {
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ version: '0.2.3-alpha.4' }))
+  mkdirSync(join(dir, 'packages/experimental/cua-windows/native/entry'), { recursive: true })
+  writeFileSync(join(dir, 'packages/experimental/cua-windows/native/entry/CuaWindows.csproj'), '<Project><PropertyGroup><TargetFramework>net48</TargetFramework></PropertyGroup></Project>')
+  mkdirSync(join(dir, 'apps/desktop/scripts'), { recursive: true })
+  writeFileSync(join(dir, 'apps/desktop/scripts/package-target.ts'), buildsHelper ? "await packagingStep(dir, 'windows:cua-helper', async () => {})" : '// no helper step')
+}
+
+test('verifyDesktopHelper：上游打包自编 helper（无清单）→ 补写清单并全量校验', () => {
+  const dir = workspace()
+  try {
+    const upstream = join(dir, 'up')
+    mkdirSync(upstream)
+    fakeUpstream(upstream, { buildsHelper: true })
+    assert.equal(upstreamBuildsDesktopHelper(upstream), true)
+    const packageRoot = join(dir, 'pkg')
+    const helperDir = join(packageRoot, 'native', 'bin', 'win-x64')
+    mkdirSync(helperDir, { recursive: true })
+    writeFileSync(join(helperDir, HELPER_EXECUTABLE), 'MZ-upstream-built')
+    writeFileSync(join(helperDir, 'CuaProtocol.dll'), 'dll')
+    const { manifest, adopted } = verifyDesktopHelper(packageRoot, { root: upstream, commit: COMMIT, nativeSource: NATIVE_SOURCE, sdk: SDK })
+    assert.equal(adopted, true)
+    assert.equal(manifest.runtime, 'netfx')
+    assert.equal(manifest.builtBy, 'upstream-desktop-package')
+    assert.equal(manifest.nativeSource.digest, NATIVE_SOURCE.digest)
+    // 第二次：清单已在，走常规校验
+    assert.equal(verifyDesktopHelper(packageRoot, { root: upstream, commit: COMMIT, nativeSource: NATIVE_SOURCE, sdk: SDK }).adopted, false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('verifyDesktopHelper：上游不自编时缺清单照旧失败；自编但缺 exe 也失败；摘要提交不符失败', () => {
+  const dir = workspace()
+  try {
+    const upstream = join(dir, 'up')
+    mkdirSync(upstream)
+    fakeUpstream(upstream, { buildsHelper: false })
+    const packageRoot = join(dir, 'pkg')
+    const helperDir = join(packageRoot, 'native', 'bin', 'win-x64')
+    mkdirSync(helperDir, { recursive: true })
+    writeFileSync(join(helperDir, HELPER_EXECUTABLE), 'MZ')
+    assert.throws(() => verifyDesktopHelper(packageRoot, { root: upstream, commit: COMMIT, nativeSource: NATIVE_SOURCE, sdk: SDK }), /缺少 cua-helper\.json/u)
+    fakeUpstream(upstream, { buildsHelper: true })
+    assert.throws(() => verifyDesktopHelper(packageRoot, { root: upstream, commit: OTHER_COMMIT, nativeSource: NATIVE_SOURCE, sdk: SDK }), /原生源码摘要来自/u)
+    rmSync(join(helperDir, HELPER_EXECUTABLE))
+    assert.throws(() => verifyDesktopHelper(packageRoot, { root: upstream, commit: COMMIT, nativeSource: NATIVE_SOURCE, sdk: SDK }), /仍缺/u)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

@@ -322,7 +322,7 @@ export function verifyPayload(directory, expect = {}) {
  * 生成 cua-helper.json（files 不含清单自身）。只写元数据，不复制 payload。
  * @returns {object} 写下的清单。
  */
-export function writeManifest(directory, { commit, version, sdk, architecture = DEFAULT_ARCHITECTURE, signing = 'unsigned', nativeSource, runtime = 'netcore' }) {
+export function writeManifest(directory, { commit, version, sdk, architecture = DEFAULT_ARCHITECTURE, signing = 'unsigned', nativeSource, runtime = 'netcore', builtBy }) {
   if (!HELPER_RUNTIMES.includes(runtime)) throw new Error(`cua-helper: runtime 取值非法：${String(runtime)}`)
   if (!/^[0-9a-f]{40}$/u.test(commit)) throw new Error(`cua-helper: commit 不是 40 位小写十六进制：${commit}`)
   if (typeof sdk !== 'string' || sdk.trim() === '') throw new Error('cua-helper: 缺少 .NET SDK 版本，无法生成 buildKey')
@@ -346,6 +346,7 @@ export function writeManifest(directory, { commit, version, sdk, architecture = 
     executable: HELPER_EXECUTABLE,
     runtime,
     requiredFiles: REQUIRED_RUNTIME_FILES_BY_RUNTIME[runtime],
+    ...(builtBy === undefined ? {} : { builtBy }),
     sha256: files[HELPER_EXECUTABLE],
     signing,
     nativeSource,
@@ -397,6 +398,45 @@ export function verifyInstalled(packageRoot, expect = {}) {
     throw new Error(`cua-helper: 安装态缺 ${executable}（上游 prepareNativeExecutable 会以 ENOENT 拒绝激活）`)
   }
   return verifyPayload(directory, expect)
+}
+
+/**
+ * 上游是否在桌面打包阶段自己编 helper。853e0ed004（0.2.3-alpha.4）起，
+ * apps/desktop/scripts/package-target.ts 在 Windows 目标上有一个 `windows:cua-helper` 步骤：
+ * 先清空 native/bin/win-<arch>，再 `pnpm run build:native:<arch>` 重编。我们提前摆进去的 payload
+ * （连同 cua-helper.json）会被它整个换掉，所以安装态目录里只剩上游自己的产物。
+ * @param {string} root - 上游仓根目录。
+ */
+export function upstreamBuildsDesktopHelper(root) {
+  const path = join(resolve(root), 'apps', 'desktop', 'scripts', 'package-target.ts')
+  return existsSync(path) && readFileSync(path, 'utf8').includes("'windows:cua-helper'")
+}
+
+/**
+ * 桌面端安装态 helper 校验：有清单就照常全量校验；没有清单、且上游在打包时自己编了 helper，
+ * 就给这份上游产物补写清单再校验。补写只在这两个前提都成立时发生：
+ *   - 摘要 nativeSource 是打包**之前**对同一棵原样 native 树取的（--digest 会拒绝被改过的树）；
+ *   - 上游的打包步骤就在这棵树上编译，中间没有别的写入方。
+ * 补写的清单如实记录「谁编的」：signing 仍是 unsigned，builtBy 标成 upstream-desktop-package。
+ * @param {string} packageRoot - 安装态 dsh-cua-windows 包目录。
+ * @param {{root: string, commit: string, architecture?: string, nativeSource: object}} options
+ */
+export function verifyDesktopHelper(packageRoot, { root, commit, architecture = DEFAULT_ARCHITECTURE, nativeSource, sdk }) {
+  const directory = installedHelperDirectory(packageRoot, architecture)
+  if (existsSync(join(directory, MANIFEST_NAME)) || !upstreamBuildsDesktopHelper(root)) {
+    return { manifest: verifyInstalled(packageRoot, { commit, architecture }), adopted: false }
+  }
+  if (!existsSync(join(directory, HELPER_EXECUTABLE))) {
+    throw new Error(`cua-helper: 上游打包步骤之后安装态仍缺 ${join(directory, HELPER_EXECUTABLE)}`)
+  }
+  validateNativeSource(nativeSource, 'verifyDesktopHelper')
+  if (nativeSource.upstreamCommit !== commit) {
+    throw new Error(`cua-helper: 原生源码摘要来自 ${nativeSource.upstreamCommit}，本次打包是 ${commit}`)
+  }
+  const project = join(resolve(root), PROVIDER_PACKAGE, 'native', 'entry', 'CuaWindows.csproj')
+  const runtime = helperRuntimeFromProject(readFileSync(project, 'utf8'))
+  writeManifest(directory, { commit, version: upstreamVersion(root), sdk: sdk ?? dotnetVersion(), architecture, nativeSource, runtime, builtBy: 'upstream-desktop-package' })
+  return { manifest: verifyPayload(directory, { commit, architecture, nativeSourceDigest: nativeSource.digest }), adopted: true }
 }
 
 /** 把 payload 复制到任意安装态包目录的 native/bin/win-<arch>（portable 的 app/node_modules 用）。
