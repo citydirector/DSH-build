@@ -44,3 +44,7 @@ test('desktop 作业把 check 的 glue 传给构建', () => {
   const entry = lines.slice(envIndex + 1).find(line => line.startsWith('      DSH_GLUE: '))
   assert.equal(entry, '      DSH_GLUE: ${{ needs.check.outputs.glue }}')
 })
+
+test('桌面打包经 CL 环境变量确认 MSVC 的 experimental/coroutine 弃用（app-cast helper 在 MSVC 14.52 上才能编过）', () => {
+  assert.match(BUILD, /CL: \[process\.env\.CL, '\/D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS'\]/u)
+})

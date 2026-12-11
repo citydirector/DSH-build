@@ -244,6 +244,11 @@ function main() {
       // pack-local-packages.ts 又拿 'local' 去校验构建记录。我们的绿色包仍是 DeepSeek Harness，
       // 构建记录是 official 的 —— 让那一步读我们真实用的 profile，否则必然对不上。
       DSH_BUILD_CLIENT_PROFILE: 'official',
+      // 上游 0.3.0-alpha.1 起，Windows 打包会用 MSVC 现编 app-cast helper（cl /std:c++17，含 C++/WinRT 头）。
+      // C++17 下 WinRT 头走 <experimental/coroutine>，windows-latest 的 MSVC 14.52（VS 18）把它从警告升成
+      // static_assert（STL1011）。上游自己的打包机不报这个错；我们不改上游源码，只经 cl 认的 CL 环境变量
+      // 加上 MSVC 指定的确认宏（vcvarsall 会原样带过去）。老版本 MSVC 上这个宏是空操作。
+      CL: [process.env.CL, '/D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS'].filter(Boolean).join(' '),
     }
     if (process.env.DSH_DESKTOP_RUN_PACKAGED_SMOKE !== '1') packageEnv.DSH_DESKTOP_SKIP_PACKAGED_SMOKE = '1'
     const pack = pnpmInvocation(['--filter', '@deepseek-ai/dsh-desktop', 'run', 'package:win:x64:unsigned', '--', '--dir'])
