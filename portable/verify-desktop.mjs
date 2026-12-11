@@ -9,6 +9,7 @@
 //   6. 数据面：产物不含 data/
 //
 // 用法: node verify-desktop.mjs [--dir <staged package>]
+import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -22,6 +23,42 @@ import { RUNTIME_PACKAGES as BROWSER_USE_PACKAGES } from './patch-desktop-browse
 import { parseAsarBuffer, readAsarFile, walkAsarEntries } from './asar-format.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
+
+/** 上游 cua-animations（630c5a4812 起，dsh-cua-bundle 依赖它）在运行时树里的包目录。 */
+export const ANIMATIONS_PACKAGE = 'dsh/node_modules/@deepseek-ai/dsh-cua-animations'
+
+/**
+ * 动画器（dsh-cua-animator）的安装态校验。
+ *
+ * 上游 prepare-dsh 在 win32 上编译它并按 dsh-cua-animator.json 的 sha256 + PE 架构核对（build-cua-animator.ts），
+ * electron-builder 再把 native/bin 整树解到 app.asar.unpacked。插件在 exe 不存在时**静默不注册**任何监听
+ * （cua-animations/src/index.ts），所以产物里少了它不会报错、只会没有边框/指针动画 —— 这里把它变成显式检查。
+ * 只校验上游自己的构建记录；它不是 cua-windows helper，不进 cua-helper.json。
+ * @param {string} unpackedRoot - resources/app.asar.unpacked。
+ * @param {string[]} asarPaths - app.asar 里的全部条目。
+ * @param {string} [target] - 平台目录名（默认 win32-x64）。
+ * @returns {{ ok: boolean, label: string, detail?: string }[]} 检查结果；包不在运行时树里时返回空（无从要求）。
+ */
+export function checkAnimator(unpackedRoot, asarPaths, target = 'win32-x64') {
+  const manifest = ANIMATIONS_PACKAGE + '/package.json'
+  if (!asarPaths.includes(manifest) && !existsSync(join(unpackedRoot, manifest))) return []
+  const directory = join(unpackedRoot, ANIMATIONS_PACKAGE, 'native/bin', target)
+  const exe = join(directory, 'dsh-cua-animator.exe')
+  const recordPath = join(directory, 'dsh-cua-animator.json')
+  const label = `computer-use: CUA 动画器 native/bin/${target} 已 unpack 且与构建记录一致`
+  if (!existsSync(exe)) {
+    const inAsar = asarPaths.includes(`${ANIMATIONS_PACKAGE}/native/bin/${target}/dsh-cua-animator.exe`)
+    return [{ ok: false, label, detail: inAsar ? '只留在 asar 里 → 进程起不来' : '缺 dsh-cua-animator.exe（插件会静默不画动画）' }]
+  }
+  if (!existsSync(recordPath)) return [{ ok: false, label, detail: '缺 dsh-cua-animator.json' }]
+  let record
+  try { record = JSON.parse(readFileSync(recordPath, 'utf8')) } catch { return [{ ok: false, label, detail: 'dsh-cua-animator.json 不是 JSON' }] }
+  const sha256 = createHash('sha256').update(readFileSync(exe)).digest('hex')
+  if (record?.platform !== target || record?.sha256 !== sha256) {
+    return [{ ok: false, label, detail: `记录 ${String(record?.platform)}/${String(record?.sha256).slice(0, 12)} 与 exe ${target}/${sha256.slice(0, 12)} 不符` }]
+  }
+  return [{ ok: true, label }]
+}
 
 function main() {
   const { values } = parseArgs({ options: { dir: { type: 'string', default: join(HERE, 'build', 'dsh-desktop') } } })
@@ -236,6 +273,8 @@ function main() {
       problems.push(`FAIL computer-use helper — ${error instanceof Error ? error.message : String(error)}`)
       check(false, 'computer-use: CUA helper 安装态完整')
     }
+    // 动画器：上游 0.3.0-alpha.1 起随 dsh-cua-bundle 一起进运行时树（见 checkAnimator 的说明）。
+    for (const result of checkAnimator(unpackedRoot, asarPaths)) check(result.ok, result.label, result.detail)
   } catch (error) {
     problems.push(`FAIL computer-use surface — ${error instanceof Error ? error.message : String(error)}`)
   }

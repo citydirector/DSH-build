@@ -393,7 +393,7 @@ jobs:
         run: node --test "_build_repo/tests/*.test.mjs"
 
       # 桌面端在 install 前把 helper 摆进上游树：build-desktop.mjs 会在打包前用 cua-helper.mjs
-      # 校验整树摘要（缺件/架构/提交不符都直接失败），asarUnpack 的 native/bin/** 才有东西可解。
+      # 校验整树摘要（缺件/架构/提交不符都直接失败）。native/bin 由上游自己的 asarUnpack 模式解出。
       - uses: actions/download-artifact@v8
         with:
           name: cua-helper-win-x64
@@ -414,6 +414,13 @@ jobs:
       # 桌面端不部署，所以**不加** node-linker=hoisted：prepare-*/electron-builder 都按上游 workspace 布局写的。
       - name: Install dependencies (workspace default linker)
         run: pnpm --pm-on-fail=ignore install --frozen-lockfile --config.allowUnusedPatches=true
+
+      # 上游打包在 Windows 目标上自己编 .NET helper（cua-windows）与 CUA 动画器（cua-animations，
+      # net48 + LangVersion 14 → 需要 .NET 10 SDK）。上游 windows-package.yml 同样显式装 10.0.x，
+      # 不赌 runner 镜像里恰好有。
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "10.0.x"
 
       # 清单驱动的 update.exe（与便携版同一份源码：靠包内 update.json 认自己的资产前缀与镜像范围）
       - name: Compile updater

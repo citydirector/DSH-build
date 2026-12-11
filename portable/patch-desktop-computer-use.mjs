@@ -10,10 +10,10 @@
 //      profile 的插件行解析，缺一不可）。版本取自构建树里已安装的清单，上游升级自动跟随。
 //      旧提供方保留声明只为「用户自定义 profile 仍引用它时不会突然缺包」；默认运行链已改挂
 //      dsh-cua-bundle（见 patch-cua-defaults.mjs），不再指向旧 provider。
-//   2. 解包：给 electron-builder 的 asarUnpack 补上 @trycua/**、@ubjs/** 与 native/bin/**。
-//      native/bin 必须整树解出：cua-windows 的 helper 是 .NET 发布目录（exe + dll + deps.json +
-//      runtimeconfig.json），只有 exe 解出来等于没解；上游 nativeExecutablePath 也明确把
-//      app.asar 映射到 app.asar.unpacked。
+//   2. 解包：给 electron-builder 的 asarUnpack 补上 @trycua/** 与 @ubjs/**。
+//      helper 的 native/bin 由上游自己整树解出（dsh-cua-windows / dsh-cua-macos / dsh-cua-animations
+//      各一条，da0d984 之前已有 cua-windows 那条）；我们只在上游那条 cua-windows 模式消失时才补回
+//      一条同样窄的模式，不再用宽泛的 '**/native/bin/**'。
 //   3. 原生库路径映射：改 @ubjs/node 的 resolveLibPath，见 patchUbjsLibPath 的说明。
 //
 // 锚点缺失会直接抛错，宁可构建失败也不静默出一个装不上原生运行时的包。
@@ -32,16 +32,17 @@ const MANIFESTS = [
 const PROVIDER_DIR = 'packages/experimental/computer-use-cua-driver-native'
 /** 上游 Builder 配置（asarUnpack 数组在里面）。 */
 const BUILDER_CONFIG = 'apps/desktop/scripts/electron-builder-config.mjs'
-/** asarUnpack 数组首行的行尾 —— 插入锚点。只认行尾：上游会在数组开头加条目（如帧转发的
- *  `${receiverBase}.json`），整行匹配会随之失配。插在这个逗号之后，同一行后面再多出条目也仍是合法数组。 */
-const UNPACK_ANCHOR = "'**/spawn-helper', '**/@vscode/ripgrep-*/bin/rg',"
-/** 要补进去的解包模式：@ubjs 必须解出来（打包后要在那份真实文件上补原生库路径映射）；
- *  @trycua 一并解出，让 SDK 的 JS 与清单也落在真实路径上。原生的 .dll/.node 由上游按文件类型解包。
- *  native/bin 是新链 helper 的完整 .NET 发布目录：上游 nativeExecutablePath 会读
- *  app.asar.unpacked/…/native/bin/win-<arch>/dsh-cua-windows.exe，只解 exe 不够。 */
-const UNPACK_PATTERNS = "    '**/@trycua/**', '**/@ubjs/**', '**/native/bin/**',"
-/** 判定「已打过」用的标记（两个模式都要在）。 */
-const UNPACK_MARKS = ["'**/@ubjs/**'", "'**/native/bin/**'"]
+/** asarUnpack 数组的开头 —— 插入锚点。插在 `[` 之后：上游在数组里增删条目（帧转发的
+ *  `${receiverBase}.json`、2026-12 的 landlock-run 插在 spawn-helper 与 ripgrep 之间）都不影响它；
+ *  以前锚的是首行行尾，上游每插一个条目就断一次。 */
+const UNPACK_ANCHOR = 'const unpack = ['
+/** 一定要补进去的解包模式：@ubjs 必须解出来（打包后要在那份真实文件上补原生库路径映射）；
+ *  @trycua 一并解出，让 SDK 的 JS 与清单也落在真实路径上。原生的 .dll/.node 由上游按文件类型解包。 */
+export const UNPACK_PATTERNS = ["'**/@trycua/**'", "'**/@ubjs/**'"]
+/** 上游自己解 cua-windows helper 发布目录的那条模式的特征串（native/bin 下 exe 读身旁的配置文件）。 */
+const UPSTREAM_HELPER_UNPACK = '@deepseek-ai/dsh-cua-windows/native/bin/'
+/** 上游那条一旦消失时的兜底：与上游同样窄，只解 cua-windows 的 native/bin。 */
+export const HELPER_UNPACK_FALLBACK = "'**/node_modules/@deepseek-ai/dsh-cua-windows/native/bin/**/*'"
 /** 构建平台后缀（win32-x64 / darwin-arm64 …）。 */
 const PLATFORM_SUFFIX = `${process.platform}-${process.arch}`
 
@@ -301,17 +302,22 @@ export function patchUbjsFile(path) {
  *
  * 上游的 asarUnpack 只解 .node/.dll/.so/.exe，JS 仍留在 asar 里；而映射补丁要能生效，需要
  * @ubjs 的 resolve-lib.js 在 asar 外有真实副本（打包后补打的就是它）。
+ * cua-windows helper 的 native/bin 上游自己解；那条模式若被上游删掉，这里补一条同样窄的兜底，
+ * 否则 helper 的发布目录会留在 asar 里（.NET 侧读不到身旁的文件），打包后 verifyDesktopHelper 也会拦下。
  * @param {string} root - upstream 仓库根目录。
- * @returns {{ changed: boolean, path: string }} 是否改动与改动的文件。
+ * @returns {{ changed: boolean, path: string, added: string[] }} 是否改动、改动的文件与补进去的模式。
  */
 export function patchAsarUnpack(root) {
   const path = join(root, BUILDER_CONFIG)
   const source = readFileSync(path, 'utf8')
-  if (UNPACK_MARKS.every((mark) => source.includes(mark))) return { changed: false, path }
-  const edit = { name: 'asarUnpack 锚点（上游改了结构？）', from: UNPACK_ANCHOR, to: UNPACK_ANCHOR + '\n' + UNPACK_PATTERNS }
+  const wanted = [...UNPACK_PATTERNS]
+  if (!source.includes(UPSTREAM_HELPER_UNPACK)) wanted.push(HELPER_UNPACK_FALLBACK)
+  const missing = wanted.filter((pattern) => !source.includes(pattern))
+  if (missing.length === 0) return { changed: false, path, added: [] }
+  const edit = { name: 'asarUnpack 锚点（上游改了结构？）', from: UNPACK_ANCHOR, to: UNPACK_ANCHOR + missing.join(', ') + ', ' }
   const { text } = applyEditsToText(source, [edit], 'patch-desktop-computer-use', BUILDER_CONFIG)
   writeFileSync(path, text)
-  return { changed: true, path }
+  return { changed: true, path, added: missing }
 }
 
 if (import.meta.main) {
@@ -320,7 +326,7 @@ if (import.meta.main) {
   const { added, unpacked, libPath } = patchDesktopComputerUse(root)
   const parts = Object.entries(added).map(([manifest, names]) =>
     manifest + ': ' + (names.length === 0 ? '（已声明，无改动）' : names.join(', ')))
-  if (unpacked.changed) parts.push('asarUnpack: 已补 @trycua/** @ubjs/** native/bin/** 解包')
+  if (unpacked.changed) parts.push('asarUnpack: 已补 ' + unpacked.added.join(' '))
   parts.push('@ubjs asar 映射: ' + (libPath.patched.length > 0 ? '已打 ' + libPath.patched.length + ' 处' : '已在位'))
   console.log('patch-computer-use: ' + parts.join(' | '))
 }

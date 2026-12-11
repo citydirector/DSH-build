@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "platform": "windows",
+  "buildKey": "4c01baa0c06f87e5f0d480f8c5b6d68a3f74ac5a1d4243a23837fb9bb3dbecfb",
+  "version": "0.2.2-rc.3",
+  "commit": "39163dd30f703a79079e2d2446545cff3c453738",
+  "architecture": "x64",
+  "executable": "dsh-cua-windows.exe",
+  "runtime": "netcore",
+  "requiredFiles": [
+    "dsh-cua-windows.exe",
+    "dsh-cua-windows.dll",
+    "dsh-cua-windows.deps.json",
+    "dsh-cua-windows.runtimeconfig.json"
+  ],
+  "sha256": "76a57d1e9827d72aa432ca62be42fe46a5fbc101024fb1529e81acd6cffac920",
+  "signing": "unsigned",
+  "nativeSource": {
+    "algorithm": "sha256-tree-v1",
+    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "upstreamCommit": "39163dd30f703a79079e2d2446545cff3c453738",
+    "fileCount": 2,
+    "files": {
+      "entry/Input.cs": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "entry/Win32.cs": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    }
+  },
+  "files": {
+    "CuaProtocol.dll": "76df1aa87e517708661da2e8b272e58993133ebc391f6ff5894b3c28d8555c9e",
+    "dsh-cua-windows.deps.json": "71fb1d334cef29ab54ef2fe663aa758f47379fae3d40d663d7aad84901bcd80c",
+    "dsh-cua-windows.dll": "7eef609953901fcf538df9551a8f818438b9cc559876279626b808a3305a0ef6",
+    "dsh-cua-windows.exe": "76a57d1e9827d72aa432ca62be42fe46a5fbc101024fb1529e81acd6cffac920",
+    "dsh-cua-windows.runtimeconfig.json": "ce43a12006c4bacc46327612fd55eb21531844cecf1b16345dde229023ccc114",
+    "System.Private.CoreLib.dll": "cf14ed09a3ab69799493ff21c0d8215404320cb21598110a36cf8dd170dedfb8"
+  }
+}

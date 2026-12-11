@@ -3,14 +3,14 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { patchDesktopUpdate, isPatched as updatePatched, EDITS } from '../portable/patch-desktop-update.mjs'
 import { patchDesktopPortable, DESKTOP_FILES } from '../portable/patch-desktop-portable.mjs'
 import { patchDesktopToolchain, EDITS as TOOLCHAIN_EDITS } from '../portable/patch-desktop-toolchain.mjs'
-import { patchDesktopComputerUse, patchAsarUnpack, patchUbjsFile, patchUbjsLibPath, RUNTIME_PACKAGES } from '../portable/patch-desktop-computer-use.mjs'
+import { HELPER_UNPACK_FALLBACK, patchDesktopComputerUse, patchAsarUnpack, patchUbjsFile, patchUbjsLibPath, RUNTIME_PACKAGES } from '../portable/patch-desktop-computer-use.mjs'
 import { patchDesktopBrowserUse, RUNTIME_PACKAGES as BROWSER_USE_PACKAGES } from '../portable/patch-desktop-browser-use.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -361,21 +361,27 @@ test('computer-use 补丁：asarUnpack 锚点缺失时必须报错', () => {
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
-test('computer-use 补丁：asarUnpack 认得上游两种数组首行，幂等，重复命中报错', () => {
-  const tail = "'**/spawn-helper', '**/@vscode/ripgrep-*/bin/rg',"
+test('computer-use 补丁：asarUnpack 锚在数组开头，上游在数组里插条目也不断，幂等，重复命中报错', () => {
+  const helper = "\n    '**/node_modules/@deepseek-ai/dsh-cua-windows/native/bin/**/*',"
   const shapes = {
-    '数组以通配项开头': "  const unpack = ['**/*.{node,dylib,dll,so,exe}', '**/*.so.*', " + tail,
-    '通配项前插了别的条目': "  const unpack = [`${receiverBase}.json`, '**/*.{node,dylib,dll,so,exe}', '**/*.so.*', " + tail,
+    '数组以通配项开头': "  const unpack = ['**/*.{node,dylib,dll,so,exe}', '**/*.so.*', '**/spawn-helper', '**/@vscode/ripgrep-*/bin/rg',",
+    '通配项前插了别的条目': "  const unpack = [`${receiverBase}.json`, '**/*.{node,dylib,dll,so,exe}', '**/*.so.*', '**/spawn-helper', '**/@vscode/ripgrep-*/bin/rg',",
+    // 上游 2026-12（0.3.0-alpha.1 前后）在 spawn-helper 与 ripgrep 之间插了 landlock-run —— 旧锚点就断在这里。
+    'spawn-helper 与 ripgrep 之间插了条目': "  const unpack = [`${receiverBase}.json`, '**/*.{node,dylib,dll,so,exe}', '**/*.so.*', '**/spawn-helper', '**/@deepseek-ai/node-addon-system-linux-x64/bin/landlock-run', '**/@vscode/ripgrep-*/bin/rg',",
   }
   const root = mkdtempSync(join(tmpdir(), 'dsh-desktop-cua-unpack-'))
   try {
     const path = join(root, 'apps/desktop/scripts/electron-builder-config.mjs')
     mkdirSync(dirname(path), { recursive: true })
     for (const [name, line] of Object.entries(shapes)) {
-      writeFileSync(path, line + '\n    `**/libreoffice/**/*`]\n')
-      assert.equal(patchAsarUnpack(root).changed, true, name)
+      const original = line + helper + '\n    `**/libreoffice/**/*`]\n'
+      writeFileSync(path, original)
+      const result = patchAsarUnpack(root)
+      assert.equal(result.changed, true, name)
+      assert.deepEqual(result.added, ["'**/@trycua/**'", "'**/@ubjs/**'"], name + '：上游已解 helper 时只补两棵 JS 树')
       const patched = readFileSync(path, 'utf8')
-      assert.ok(patched.startsWith(line + "\n    '**/@trycua/**', '**/@ubjs/**', '**/native/bin/**',\n"), name)
+      assert.equal(patched, original.replace('const unpack = [', "const unpack = ['**/@trycua/**', '**/@ubjs/**', "), name)
+      assert.ok(!patched.includes("'**/native/bin/**'"), name + '：不再补宽泛的 native/bin 模式')
       assert.equal(patchAsarUnpack(root).changed, false, name + '：第二次必须无改动')
       assert.equal(readFileSync(path, 'utf8'), patched, name)
     }
@@ -383,6 +389,36 @@ test('computer-use 补丁：asarUnpack 认得上游两种数组首行，幂等�
     writeFileSync(path, twice)
     assert.throws(() => patchAsarUnpack(root), /asarUnpack 锚点.*found 2/)
     assert.equal(readFileSync(path, 'utf8'), twice, '报错时不能写入')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('computer-use 补丁：上游删掉 cua-windows 的 native/bin 解包模式时补一条同样窄的兜底', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-desktop-cua-unpack-fallback-'))
+  try {
+    const path = join(root, 'apps/desktop/scripts/electron-builder-config.mjs')
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, "  const unpack = ['**/*.{node,dylib,dll,so,exe}', '**/spawn-helper',\n    `**/libreoffice/**/*`]\n")
+    const result = patchAsarUnpack(root)
+    assert.deepEqual(result.added, ["'**/@trycua/**'", "'**/@ubjs/**'", HELPER_UNPACK_FALLBACK])
+    assert.ok(readFileSync(path, 'utf8').startsWith("  const unpack = ['**/@trycua/**', '**/@ubjs/**', " + HELPER_UNPACK_FALLBACK + ", '**/*.{node"))
+    assert.equal(patchAsarUnpack(root).changed, false, '兜底补过之后第二次无改动')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('computer-use 补丁：真实上游 electron-builder-config 能打上（UI_LOCATE_UPSTREAM / DSH_DESKTOP_SOURCE 指向上游树时）', (t) => {
+  const upstream = process.env.DSH_DESKTOP_SOURCE ?? process.env.UI_LOCATE_UPSTREAM
+  const config = upstream === undefined ? undefined : join(upstream, 'apps/desktop/scripts/electron-builder-config.mjs')
+  if (config === undefined || !existsSync(config)) { console.log('  skip 没有上游树（真实 electron-builder-config 用例）'); return }
+  const root = mkdtempSync(join(tmpdir(), 'dsh-desktop-cua-unpack-real-'))
+  try {
+    const path = join(root, 'apps/desktop/scripts/electron-builder-config.mjs')
+    mkdirSync(dirname(path), { recursive: true })
+    const source = readFileSync(config, 'utf8')
+    writeFileSync(path, source)
+    const result = patchAsarUnpack(root)
+    if (source.includes("'**/@ubjs/**'")) { assert.equal(result.changed, false); return }
+    assert.equal(result.changed, true)
+    assert.ok(readFileSync(path, 'utf8').includes("const unpack = ['**/@trycua/**', '**/@ubjs/**', "))
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
