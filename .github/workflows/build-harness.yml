@@ -95,11 +95,12 @@ jobs:
           BUILD_SHA: ${{ github.sha }}
         run: bash _build_repo/ci/resolve-target.sh
 
-  # -------- Windows Computer Use helper（.NET 10 self-contained） --------
-  # 单一来源：三份产物都从这里取同一个 payload。上游 cua-windows 在安装态只 access() 已有文件、
-  # 从不编译（packages/experimental/cua-windows/src/native-build.ts 的 prepareNativeExecutable），
-  # 而用户机器没有 .NET SDK —— 所以 helper 必须由 CI 产好、随包发行。
-  # 上传**目录**而不是 zip：下游 job 的 stage 直接读目录树，跨平台（ubuntu 的 npm job）不必解压。
+  # -------- Windows Computer Use helper（按上游 cua-helper-package-windows.yml 的步骤构建） --------
+  # npm 与 portable 从这里取同一个 payload；desktop 用上游打包步骤自己编的那份（package-target.ts）。
+  # 上游 cua-windows 在安装态只 access() 已有文件、从不编译，而用户机器没有 .NET SDK —— 所以 helper 必须由
+  # CI 产好、随包发行。构建不再是本仓自己的一套：cua-helper.mjs build 从上游 checkout 里读出那份 workflow
+  # 的 run 步骤原样执行（locked restore + Protocol.Tests → publish → cua-helper.json → zip），产物与上游
+  # release 用的 helper 同形。上传**目录**：下游 stage 直接读目录树，ubuntu 的 npm job 不必解压。
   cua-helper:
     needs: check
     if: needs.check.outputs.skip != 'true'
@@ -134,9 +135,11 @@ jobs:
           check-latest: true
       - name: Assert Node.js matches upstream engines
         run: node _build_repo/ci/align-node.mjs --assert
-      # locked restore → Protocol.Tests → win-x64 self-contained publish → cua-helper.json → 自校验
-      - name: Build the win-x64 helper and verify the payload
-        run: _build_repo/ci/portable/build-cua-helper.ps1 -Root . -Commit ${{ needs.check.outputs.sha }}
+      # 只读审计：上游 CUA 源码没有本地注入残留，helper 才是「原样上游源码」编出来的。
+      - name: Audit upstream CUA source
+        run: node _build_repo/portable/patch-cua-ui-locate-bridge.mjs --check --root .
+      - name: Build the win-x64 helper with upstream's packaging steps
+        run: node _build_repo/portable/cua-helper.mjs build --root . --commit ${{ needs.check.outputs.sha }}
       - uses: actions/upload-artifact@v7
         with:
           name: cua-helper-win-x64
@@ -195,15 +198,12 @@ jobs:
       # 上游 CUA 源码不动，所以这里没有 CUA 源码补丁。
       - name: Apply CUA default bundle
         run: node _build_repo/portable/patch-cua-defaults.mjs .
-      # 取原生源码摘要：helper 是在**这棵（原样的）** native 树上编译的，digest 相同才算同一份。
-      # 摘要工具对被污染的上游树会拒绝出值，所以这一步同时是「源码没被动过」的守门。
-      - name: Capture the native source digest
-        run: |
-          node _build_repo/portable/patch-cua-ui-locate-bridge.mjs --digest --root . > native-digest.log 2>&1
-          grep '"kind":"cua-helper-native-source"' native-digest.log > native-source.json
-          node -e "const s=require('./native-source.json');if(s.kind!=='cua-helper-native-source')throw new Error('native 摘要工具没有输出原生源码摘要');console.log('native digest', s.digest, s.fileCount, 'files')"
+      - name: Audit upstream CUA source
+        run: node _build_repo/portable/patch-cua-ui-locate-bridge.mjs --check --root .
+      # 上游 release-publish.yml「Stage Windows CUA helper」的语义：解到原本不存在的 native/bin/win-x64，
+      # 再按 cua-helper.json 核对整树与提交。
       - name: Stage the Windows helper into the upstream tree
-        run: node _build_repo/portable/cua-helper.mjs stage --from cua-helper --root . --commit ${{ needs.check.outputs.sha }} --native-source-file native-source.json
+        run: node _build_repo/portable/cua-helper.mjs stage --from cua-helper --root . --commit ${{ needs.check.outputs.sha }}
       - name: Install dependencies
         run: pnpm --pm-on-fail=ignore install --frozen-lockfile
       - name: Build
@@ -214,7 +214,7 @@ jobs:
       - name: Verify the helper inside the published tarball
         run: |
           tarball=$(ls dist/npm/*cua-windows*.tgz)
-          node _build_repo/portable/cua-helper.mjs verify-tarball --tarball "$tarball" --commit ${{ needs.check.outputs.sha }} --native-source-file native-source.json
+          node _build_repo/portable/cua-helper.mjs verify-tarball --tarball "$tarball" --commit ${{ needs.check.outputs.sha }}
       - name: Archive npm tarballs
         run: zip -r "dsh-npm-tarballs-${{ needs.check.outputs.short_sha }}.zip" dist/npm
       - uses: actions/upload-artifact@v7
@@ -280,16 +280,10 @@ jobs:
       # 上游 CUA 源码不动。
       - name: Apply CUA default bundle
         run: node _build_repo/portable/patch-cua-defaults.mjs .
-      # 取原生源码摘要：只认这棵原样 native 树上编译的 helper，digest 不符即拒绝。
-      - name: Capture the native source digest
-        run: |
-          node _build_repo/portable/patch-cua-ui-locate-bridge.mjs --digest --root . > native-digest.log 2>&1
-          $hit = @(Get-Content native-digest.log | Where-Object { $_ -match '"kind"\s*:\s*"cua-helper-native-source"' })
-          if ($hit.Count -ne 1) { throw "native 摘要工具应输出且只输出一行原生源码摘要，实际 $($hit.Count) 行" }
-          Set-Content -Path native-source.json -Value $hit[0] -Encoding utf8NoBOM
-          node -e "const s=require('./native-source.json');if(s.kind!=='cua-helper-native-source')throw new Error('native 摘要工具没有输出原生源码摘要');console.log('native digest', s.digest, s.fileCount, 'files')"
+      - name: Audit upstream CUA source
+        run: node _build_repo/portable/patch-cua-ui-locate-bridge.mjs --check --root .
       - name: Stage the Windows helper into the upstream tree
-        run: node _build_repo/portable/cua-helper.mjs stage --from cua-helper --root . --commit ${{ needs.check.outputs.sha }} --native-source-file native-source.json
+        run: node _build_repo/portable/cua-helper.mjs stage --from cua-helper --root . --commit ${{ needs.check.outputs.sha }}
       - name: Install dependencies (hoisted)
         run: pnpm --pm-on-fail=ignore install --frozen-lockfile --config.node-linker=hoisted --config.allowUnusedPatches=true
       - name: Build
@@ -344,7 +338,9 @@ jobs:
   # 与 portable 同一上游提交、同一 Release。用上游**自己的**依赖布局（isolated linker）与 Electron 运行时；
   # 兼容性补丁由 portable/patch-desktop-*.mjs 在构建期打进去（顺序见 build-desktop.mjs 头注释）。
   desktop:
-    needs: [check, cua-helper]
+    # 不依赖 cua-helper job：桌面打包时上游 package-target.ts 会清空 native/bin/win-x64 并自己编 helper，
+    # 我们摆进去的那份反正会被换掉。build-desktop.mjs 在打包前做源码审计、打包后按上游格式核对安装态。
+    needs: [check]
     if: needs.check.outputs.skip != 'true'
     runs-on: windows-latest
     defaults:
@@ -392,25 +388,10 @@ jobs:
           UI_LOCATE_UPSTREAM: ${{ github.workspace }}
         run: node --test "_build_repo/tests/*.test.mjs"
 
-      # 桌面端在 install 前把 helper 摆进上游树：build-desktop.mjs 会在打包前用 cua-helper.mjs
-      # 校验整树摘要（缺件/架构/提交不符都直接失败）。native/bin 由上游自己的 asarUnpack 模式解出。
-      - uses: actions/download-artifact@v8
-        with:
-          name: cua-helper-win-x64
-          path: cua-helper
-      # 桌面端的默认启用补丁同样必须早于 install/build:official；build-desktop.mjs 里还会再跑一遍（幂等），
-      # 并在其后自取 digest 校验 helper。上游 CUA 源码不动。
+      # 桌面端的默认启用补丁必须早于 install/build:official；build-desktop.mjs 里还会再跑一遍（幂等）。
+      # 上游 CUA 源码不动。
       - name: Apply CUA default bundle
         run: node _build_repo/portable/patch-cua-defaults.mjs .
-      - name: Capture the native source digest
-        run: |
-          node _build_repo/portable/patch-cua-ui-locate-bridge.mjs --digest --root . > native-digest.log 2>&1
-          $hit = @(Get-Content native-digest.log | Where-Object { $_ -match '"kind"\s*:\s*"cua-helper-native-source"' })
-          if ($hit.Count -ne 1) { throw "native 摘要工具应输出且只输出一行原生源码摘要，实际 $($hit.Count) 行" }
-          Set-Content -Path native-source.json -Value $hit[0] -Encoding utf8NoBOM
-          node -e "const s=require('./native-source.json');if(s.kind!=='cua-helper-native-source')throw new Error('native 摘要工具没有输出原生源码摘要');console.log('native digest', s.digest, s.fileCount, 'files')"
-      - name: Stage the Windows helper into the upstream tree
-        run: node _build_repo/portable/cua-helper.mjs stage --from cua-helper --root . --commit ${{ needs.check.outputs.sha }} --native-source-file native-source.json
       # 桌面端不部署，所以**不加** node-linker=hoisted：prepare-*/electron-builder 都按上游 workspace 布局写的。
       - name: Install dependencies (workspace default linker)
         run: pnpm --pm-on-fail=ignore install --frozen-lockfile --config.allowUnusedPatches=true

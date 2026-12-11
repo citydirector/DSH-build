@@ -40,8 +40,9 @@ if ($missing.Count -gt 0) { throw ("browser-use 没补进来：" + ($missing -jo
 Assert-Declared 'browser-use' $browser
 
 # --- 新 Computer Use 链（默认启用）：bundle + provider + **完整** helper 目录。
-# 只看文件名不够：.NET self-contained（netcore）发布目录少了 dll/deps.json/runtimeconfig.json 中的任何一个，
-# 用户机器上 prepareNativeExecutable 的 access() 仍会通过（exe 在），进程却起不来。
+# 只看文件名不够：helper 目录（上游 cua-helper.json 登记的整棵 publish 输出）缺件时，用户机器上
+# prepareNativeExecutable 的 access() 仍会通过（exe 在），进程却可能起不来。整树摘要在 assemble-runtime 的
+# cua-helper verify-install 里核对，这里再独立确认清单与 exe 在、提交一致。
 $cua = @(
   '@deepseek-ai\dsh-cua-bundle',
   '@deepseek-ai\dsh-cua',
@@ -52,10 +53,8 @@ if ($missing.Count -gt 0) { throw ("新 Computer Use 链没补进来：" + ($mis
 $helperDir = 'portable\app\node_modules\@deepseek-ai\dsh-cua-windows\native\bin\win-x64'
 if (-not (Test-Path (Join-Path $helperDir 'cua-helper.json'))) { throw "helper 目录缺少 cua-helper.json" }
 $helper = Get-Content (Join-Path $helperDir 'cua-helper.json') -Raw | ConvertFrom-Json
-# 必需文件按清单的 runtime 走：netcore 是 exe+dll+deps.json+runtimeconfig.json，netfx（上游 512a58b 起）只有 exe。
-$requiredFiles = if ($helper.requiredFiles) { @($helper.requiredFiles) } else { @('dsh-cua-windows.exe', 'dsh-cua-windows.dll', 'dsh-cua-windows.deps.json', 'dsh-cua-windows.runtimeconfig.json') }
-foreach ($required in $requiredFiles) {
-  if (-not (Test-Path (Join-Path $helperDir $required))) { throw "helper 目录缺少 $required（$($helper.runtime) 发布目录不完整，安装态会起不来）" }
+foreach ($required in @($helper.executable) + @($helper.files.PSObject.Properties.Name)) {
+  if (-not (Test-Path (Join-Path $helperDir $required))) { throw "helper 目录缺少 $required（cua-helper.json 登记了它，安装态会起不来）" }
 }
 if ($env:UPSTREAM_SHA -and $helper.commit -ne $env:UPSTREAM_SHA) {
   throw "helper 来自提交 $($helper.commit)，本次构建是 $env:UPSTREAM_SHA（三产物必须是同一提交）"

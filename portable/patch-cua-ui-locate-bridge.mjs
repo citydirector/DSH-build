@@ -1,26 +1,20 @@
-// patch-cua-ui-locate-bridge.mjs (--check | --digest) [--root <upstream-repo-root>]
+// patch-cua-ui-locate-bridge.mjs --check [--root <upstream-repo-root>]
 //
-// **只读工具，不改上游任何源码。** 本仓不向上游 CUA 源码注入代码
-// （dispatch 分发面、系统输入队列、`deliveryMode` schema/能力位/guidance、Windows 后台投递），
-// 只保留「新链默认启用 + helper 随包 + 完整性摘要」三件事。本脚本因此只做审计与摘要，不改上游一行源码：
+// **只读审计，不改上游任何源码。** 本仓不向上游 CUA 源码注入代码
+// （dispatch 分发面、系统输入队列、`deliveryMode` schema/能力位/guidance、Windows 后台投递，2026-11-14 全部撤回）。
+// 本脚本断言上游 CUA 源码仍是原样（没有残留注入），逐文件报告 pristine / injected：
+// 干净返回 0；发现残留文件或标识符返回 1 并逐个列出——**不修、不回滚、不猜**，交给构建失败。
 //
-//   --check   断言上游 CUA 源码仍是我们 pin 的原始形状（没有残留注入），逐文件报告 pristine / injected。
-//             干净返回 0；发现残留文件或标识符返回 1 并逐个列出——**不修、不回滚、不猜**，交给构建失败。
-//   --digest  输出一行 `kind=cua-helper-native-source` 的 JSON：`cua-windows/native` 整树摘要（跳过 bin/obj）。
-//             这是 helper 的 build identity：上游 SHA 相同不代表 `dotnet publish` 出的二进制相同，
-//             把摘要写进 `cua-helper.json` 才能在事后判断某个 helper 是用哪棵 native 树构建的。
-//             摘要只允许取自**未被污染**的树，所以执行前先跑同一套 check。
+// 为什么保留：helper 在 CI 里由上游自己的步骤在这棵树上编（cua-helper.mjs build / 桌面打包），
+// 审计是「这份二进制来自原样上游源码」的唯一一道闸。cua-helper / npm / portable / desktop 四处在构建前各跑一次。
 //
-// 为什么保留而不是删掉：helper 构建、portable、desktop 三处消费者都靠 `--digest` 记录并校验
-// native 源码身份；删掉它就失去「这份二进制是不是这套源码构建的」这条证据链。
-//
-// 为什么不再需要锚点：注入代码本体已删除，没有 from/to 可匹配；本文件不再 import apply-edits。
-// 兼容：仍接受位置参数（旧调用方），推荐新写法 `--check` / `--digest --root <dir>`。
-import { createHash } from 'node:crypto'
-
+// 2026-12 起不再输出 `--digest`（native 整树摘要）：helper 改用上游 cua-helper.json（schemaVersion 1，
+// buildKey = sha256(commit, sdk, rid)），上游格式里没有摘要字段，也没有消费方；源码身份改由「同一提交 +
+// 构建前审计」保证。传 `--digest` 会明确报错，避免旧调用方静默拿不到值。
+// 兼容：仍接受位置参数（旧调用方），推荐 `--check --root <dir>`。
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 
-import { join, relative, sep } from 'node:path'
+import { join } from 'node:path'
 
 const LABEL = 'patch-cua-ui-locate-bridge'
 
@@ -58,8 +52,7 @@ const FORBIDDEN_MARKERS = [
 /**
  * 只读审计：上游树是否仍是 pin 的原始形状。
  *
- * 不抛错，把结论交回调用方——`--digest` 需要先判断能不能信这棵树，
- * 而 CLI 需要决定退出码（干净 0 / 残留 1）。
+ * 不抛错，把结论交回调用方——CLI 需要决定退出码（干净 0 / 残留 1）。
  *
  * @param {string} root - 上游仓根目录。
  * @returns {{ report: string[], problems: string[] }} problems 为空才算干净。
@@ -92,57 +85,20 @@ export function checkUpstream(root) {
   return { report, problems }
 }
 
-/**
- * helper 源码身份：整棵 `cua-windows/native` 树的摘要（相对路径 + 内容，忽略 bin/obj）。
- *
- * 口径：按相对路径排序，逐文件 `path\0bytes\0` 喂 sha256，最后整体一次 digest。
- * 空目录不参与；只收普通文件（`withFileTypes` 下 isFile()），符号链接不会跟随，
- * 所以树外内容进不了摘要。
- *
- * @param {string} root - 上游仓根目录。
- * @returns {{ digest: string, files: Record<string, string> }} digest 形如 `sha256:…`，files 逐文件摘要。
- */
-export function hashNativeTree(root) {
-  const dir = join(root, NATIVE)
-  if (!existsSync(dir)) throw new Error(`${LABEL}: missing native tree ${dir}`)
-  const files = []
-  const walk = (current) => {
-    const entries = readdirSync(current, { withFileTypes: true })
-      .sort((left, right) => (left.name < right.name ? -1 : 1))
-    for (const entry of entries) {
-      const full = join(current, entry.name)
-      if (entry.isDirectory()) {
-        if (entry.name === 'bin' || entry.name === 'obj') continue
-        walk(full)
-        continue
-      }
-      if (entry.isFile()) files.push(full)
-    }
-  }
-  walk(dir)
-  const overall = createHash('sha256')
-  const perFile = {}
-  for (const full of files) {
-    const key = relative(dir, full).split(sep).join('/')
-    const bytes = readFileSync(full)
-    perFile[key] = `sha256:${createHash('sha256').update(bytes).digest('hex')}`
-    overall.update(`${key}\u0000`).update(bytes).update('\u0000')
-  }
-  return { digest: `sha256:${overall.digest('hex')}`, files: perFile }
-}
-
 if (import.meta.main) {
   const args = process.argv.slice(2)
   const check = args.includes('--check')
-  const digest = args.includes('--digest')
-  // 位置参数与 `--root <dir>` 都接受：CI 里用 `--digest --root .`，读起来比 `. --digest` 清楚，
+  if (args.includes('--digest')) {
+    throw new Error(`${LABEL}: --digest 已移除（helper 改用上游 cua-helper.json，见文件头）；请用 --check`)
+  }
+  // 位置参数与 `--root <dir>` 都接受：CI 里用 `--check --root .`，读起来比 `. --check` 清楚，
   // 也不会让「有没有裸调用」的 grep 把只读摘要误判成改源码。
   const rootFlag = args.indexOf('--root')
   const root = rootFlag >= 0
     ? args[rootFlag + 1]
     : args.find((value, index) => !value.startsWith('--') && args[index - 1] !== '--root')
   if (root === undefined || root.startsWith('--')) {
-    throw new Error(`用法: node ${LABEL}.mjs <upstream-repo-root> [--check] [--digest]  或  --root <dir>`)
+    throw new Error(`用法: node ${LABEL}.mjs --check --root <dir>`)
   }
 
   const { report, problems } = checkUpstream(root)
@@ -155,23 +111,6 @@ if (import.meta.main) {
       process.exit(1)
     }
     console.log(`${LABEL}: 干净 — 0 pending（上游 CUA 源码未被本地注入）`)
-    process.exit(0)
-  }
-
-  if (digest) {
-    // 摘要只在干净的树上才有意义：被改过的树算出来的值无法对应任何已知上游状态。
-    if (problems.length > 0) {
-      for (const problem of problems) console.error(`${LABEL}: 污染 — ${problem}`)
-      throw new Error(`${LABEL}: 拒绝在被污染的树上生成 native 摘要（${problems.length} 处残留）`)
-    }
-    const native = hashNativeTree(root)
-    console.log(JSON.stringify({
-      kind: 'cua-helper-native-source',
-      digest: native.digest,
-      fileCount: Object.keys(native.files).length,
-      files: native.files,
-    }))
-    console.log(`${LABEL}: native ${native.digest}（${Object.keys(native.files).length} 文件，只读摘要）`)
     process.exit(0)
   }
 

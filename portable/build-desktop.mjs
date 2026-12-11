@@ -15,7 +15,7 @@ import { spawnSync } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { patchUbjsFile } from './patch-desktop-computer-use.mjs'
-import { normalizeNativeSource, sourceHelperDirectory, verifyDesktopHelper, verifyPayload } from './cua-helper.mjs'
+import { verifyDesktopHelper } from './cua-helper.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = resolve(HERE, '..')
@@ -51,20 +51,14 @@ function childEnvironment() {
 function log(step, message) { console.log('[' + step + '] ' + message) }
 
 /**
- * 取「未被注入的 native 源码树」摘要（摘要工具 `--digest --root` 的输出）。
- * 它是 helper 的 build identity：只有摘要相同，才能确认产物里的二进制是用这棵树编的。
+ * 只读审计：上游 CUA 源码是否仍是原样（没有本地注入残留）。helper 由上游打包步骤在这棵树上编，
+ * 审计不过就不打包。
  */
-function readBridgeDigest(root) {
-  const result = spawnSync(process.execPath, [join(HERE, 'patch-cua-ui-locate-bridge.mjs'), '--digest', '--root', root], { encoding: 'utf8' })
+function auditCuaSource(root) {
+  const result = spawnSync(process.execPath, [join(HERE, 'patch-cua-ui-locate-bridge.mjs'), '--check', '--root', root], { encoding: 'utf8' })
   if (result.error !== undefined) throw result.error
-  if (result.status !== 0) throw new Error('patch: native 摘要工具 --digest 失败（退出码 ' + String(result.status) + '）：' + String(result.stderr).trim())
-  const lines = String(result.stdout ?? '').trim().split(/\r?\n/u).filter((line) => line.trim() !== '')
-  // 摘要是一行 JSON，但不一定排在最后（工具的其他输出可能跟在后面）：按内容找。
-  const matches = lines.filter((line) => line.includes('"kind"') && line.includes('cua-helper-native-source'))
-  if (matches.length !== 1) throw new Error('patch: native 摘要工具 --digest 应输出且只输出一行原生源码摘要，实际 ' + matches.length + ' 行')
-  let parsed
-  try { parsed = JSON.parse(matches[0]) } catch { throw new Error('patch: native 摘要工具 --digest 的摘要行不是 JSON：' + matches[0]) }
-  return normalizeNativeSource(parsed, TAG)
+  if (result.status !== 0) throw new Error('patch: CUA 源码审计失败（退出码 ' + String(result.status) + '）：' + String(result.stderr).trim())
+  return String(result.stdout ?? '').trim().split(/\r?\n/u).pop()
 }
 
 /**
@@ -182,23 +176,14 @@ function main() {
   // 新 Computer Use 链默认启用：改 official-bundles 的 web 模板（desktop 复用）与通用默认。
   // 必须早于 build:official —— 它编译的是 src/bundles.ts。
   run('patch', process.execPath, [join(HERE, 'patch-cua-defaults.mjs'), SOURCE])
-  // 不修改上游 CUA 源码（dispatch / 系统输入队列 / deliveryMode /
-  // Windows 后台投递全部撤回）。产物只保留「新链默认启用 + helper 随包 + 完整性摘要」。
-  // 摘要工具要存在：缺失说明 build 仓不完整，直接失败，不允许产出一个没有源码身份证明的 helper。
+  // 不修改上游 CUA 源码（dispatch / 系统输入队列 / deliveryMode / Windows 后台投递全部撤回）。
+  // helper 不再由本仓预先摆进来：上游 package-target.ts 的 windows:cua-helper 步骤会清空 native/bin/win-x64
+  // 并在这棵树上自己编（853e0ed004 起）。这里只做只读审计；审计工具缺失说明 build 仓不完整，直接失败。
   const bridge = join(HERE, 'patch-cua-ui-locate-bridge.mjs')
   if (!existsSync(bridge)) {
-    throw new Error('patch: 缺少 portable/patch-cua-ui-locate-bridge.mjs —— native 摘要工具未随仓，构建必须失败')
+    throw new Error('patch: 缺少 portable/patch-cua-ui-locate-bridge.mjs —— CUA 源码审计工具未随仓，构建必须失败')
   }
-
-  // 构建前哨：helper 是在**这棵原样 native 树**上编译的。CI 的 cua-helper job 用同一棵树算摘要，
-  // 这里再算一次；工具遇到被改过的树会拒绝出值，两边不符同样失败 —— 不会出现「二进制与源码不是一套」。
-  const nativeSource = readBridgeDigest(SOURCE)
-  const helper = verifyPayload(sourceHelperDirectory(SOURCE, 'x64'), {
-    commit: TAG,
-    architecture: 'x64',
-    nativeSourceDigest: nativeSource.digest,
-  })
-  log('helper', `native/bin/win-x64 已验证（${Object.keys(helper.files).length} 个文件，buildKey ${helper.buildKey}，native ${nativeSource.digest.slice(0, 19)}…）`)
+  log('audit', auditCuaSource(SOURCE))
 
   // 上面刚声明的新依赖得真的落到 node_modules 里才进得了 asar：workflow 那次 install 在源码补丁
   // **之前**、而且是 --frozen-lockfile，新加的项它不认识。跑一次非 frozen 的全量 install —— 这里
@@ -313,17 +298,14 @@ function main() {
   } else {
     log('assemble', 'WARN 打包产物里没有 ' + stageLib + '（原生库映射未打上，验收会拦下）')
   }
-  // helper 必须真的进了 asar.unpacked 的 dsh 树：asarUnpack 少了 native/bin 模式，目录会整棵
-  // 留在 asar 里（Electron 的 fs 垫片能读，Rust/.NET 侧拿真实路径读不到），而 verify 只看文件名
-  // 会放过。这里按上游 nativeExecutablePath 的语义做安装态校验（exe + 全量摘要 + commit）。
-  // 上游 853e0ed004 起，桌面打包会在 Windows 目标上自己重编 helper（package-target.ts 的
-  // windows:cua-helper 步骤），把我们摆进去的 payload 连同 cua-helper.json 整个换掉。
-  // 这时给上游产物补写清单（摘要取自打包前的同一棵原样树），再做同一套全量校验。
+  // helper 必须真的进了 asar.unpacked 的 dsh 树，且是这次上游提交编出来的。上游打包自编的 helper
+  // 不带 cua-helper.json（那一步只在上游的 cua-helper-package-windows.yml 里），这里按上游同一算法
+  // 补写，再做整树校验 —— 三份产物里的 cua-helper.json 因此同形。
   const { manifest: installedHelper, adopted } = verifyDesktopHelper(
     join(STAGE, 'resources', 'app.asar.unpacked', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-cua-windows'),
-    { root: SOURCE, commit: TAG, architecture: 'x64', nativeSource },
+    { root: SOURCE, commit: TAG, architecture: 'x64' },
   )
-  log('assemble', `helper 已随包：native/bin/win-x64（${Object.keys(installedHelper.files).length} 个文件${adopted ? '，上游打包时自编，已补写清单' : ''}）`)
+  log('assemble', `helper 已随包：native/bin/win-x64（${Object.keys(installedHelper.files).length} 个文件${adopted ? '，上游打包时自编，已按上游格式补写清单' : ''}）`)
   log('data', 'ships no data/ (DSH_HOME is created by the app on first run)')
 
   log('7/7', 'archiving')
