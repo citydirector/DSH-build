@@ -168,6 +168,8 @@ npm test                            # 全部补丁与工具的单测
 node portable/build-desktop.mjs     # 桌面端（--skip-build / --skip-package / --no-verify）
 node portable/verify-desktop.mjs --dir <staged package>
 node portable/check-peer-pins.mjs <上游根>   # 上游精确钉版哨兵
+node portable/check-preset-rows.mjs --dir <便携 app> | --tarballs <dist/npm> | --asar <app.asar>   # 内置预设的每个插件行都解析得到
+node ci/smoke-presets.mjs --app <便携 app>          # 真实 boot 后对每个内置预设各建一次会话
 ```
 
 ### 写新补丁

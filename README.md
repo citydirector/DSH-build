@@ -168,6 +168,8 @@ npm test                            # all patch and tool tests
 node portable/build-desktop.mjs     # desktop (--skip-build / --skip-package / --no-verify)
 node portable/verify-desktop.mjs --dir <staged package>
 node portable/check-peer-pins.mjs <upstream root>   # exact peer pin sentinel
+node portable/check-preset-rows.mjs --dir <portable app> | --tarballs <dist/npm> | --asar <app.asar>   # every built-in preset row resolves
+node ci/smoke-presets.mjs --app <portable app>     # real boot, then create one session per built-in preset
 ```
 
 ### Writing a patch

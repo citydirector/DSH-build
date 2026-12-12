@@ -215,6 +215,9 @@ jobs:
         run: |
           tarball=$(ls dist/npm/*cua-windows*.tgz)
           node _build_repo/portable/cua-helper.mjs verify-tarball --tarball "$tarball" --commit ${{ needs.check.outputs.sha }}
+      # 内置预设引用的插件行：在 dsh 家族 tarball 里都得有包、有入口、@deepseek-ai/dsh* 依赖闭包齐全
+      - name: Check built-in preset rows in the tarballs
+        run: node _build_repo/portable/check-preset-rows.mjs --tarballs dist/npm
       - name: Archive npm tarballs
         run: zip -r "dsh-npm-tarballs-${{ needs.check.outputs.short_sha }}.zip" dist/npm
       - uses: actions/upload-artifact@v7
@@ -322,6 +325,9 @@ jobs:
         run: _build_repo/ci/portable/stamp.ps1
       - name: Smoke test (real boot)
         run: _build_repo/ci/portable/smoke-boot.ps1
+      # 内置预设：静态核对插件行 + 真实 boot 后对每个预设各建一次会话（smoke-boot 只看端口，拦不住预设挂载失败）
+      - name: Smoke test (built-in presets create sessions)
+        run: _build_repo/ci/portable/smoke-presets.ps1
       # 失败时把 smoke 日志作为 artifact 上传（notify-failure 读它）
       - name: Upload smoke log on failure
         if: failure()

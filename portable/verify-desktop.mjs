@@ -7,6 +7,7 @@
 //   4. 补丁在产物里：运行时段 tarball 内 dsh-workflow-ptc/lib/index.js 可解析、白名单含 instruction-hint
 //   5. 插件面：computer-use / browser-use 的包在运行时段 dsh/node_modules 里，原生二进制已 unpack
 //   6. 数据面：产物不含 data/
+//   7. 预设行：内置预设引用的每个插件行在运行时段可解析（check-preset-rows.mjs）
 //
 // 用法: node verify-desktop.mjs [--dir <staged package>]
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
@@ -21,6 +22,8 @@ import { checkAnimatorBinary } from './cua-animator.mjs'
 import { RUNTIME_PACKAGES as BROWSER_USE_PACKAGES } from './patch-desktop-browser-use.mjs'
 // asar 格式与重打包工具共用同一份实现（头部 pickle / 数据区起点 / 块间无对齐填充）
 import { parseAsarBuffer, readAsarFile, walkAsarEntries } from './asar-format.mjs'
+// 内置预设引用的插件行：包、入口、@deepseek-ai 依赖闭包都得在运行时段里（与便携版 / npm 同一份判据）
+import { asarAccessor, checkPresetRows } from './check-preset-rows.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -93,6 +96,19 @@ function main() {
       check(typeof packaged.version === 'string', 'packaged version', String(packaged.version))
     } catch (error) { problems.push(`FAIL asar manifest — ${error instanceof Error ? error.message : String(error)}`) }
   } else problems.push('FAIL resources/app.asar missing')
+
+  // 预设行：缺一个包，用户「新建会话」就是 agent-preset/invalid: <row> (<pkg>): never started
+  if (existsSync(asarPath)) {
+    const fs = asarAccessor(asarPath, 'dsh')
+    try {
+      const rows = checkPresetRows(fs)
+      check(rows.presets.length > 0 && rows.checked > 0, 'built-in preset rows found', `${rows.presets.length} presets / ${rows.checked} rows`)
+      for (const p of rows.problems) problems.push(`FAIL preset row — ${p}`)
+      if (rows.problems.length === 0 && rows.checked > 0) notes.push(`ok   built-in preset rows resolve (${rows.presets.length} presets, ${rows.checked} rows)`)
+    } catch (error) {
+      problems.push(`FAIL preset rows — ${error instanceof Error ? error.message : String(error)}`)
+    } finally { fs.close() }
+  }
 
   const migrator = join(resources, 'dsh-build', 'migrate-sessions-v4.mjs')
   check(existsSync(migrator), 'bundled session migrator')
