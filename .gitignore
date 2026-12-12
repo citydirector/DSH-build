@@ -7,3 +7,6 @@
 /portable/dsh.exe
 /_joblogs*
 /AGENTS.md
+
+# 测试的临时目录（cua-helper / bridge 测试在仓库内建的镜像，跑完即删；中断时会残留）
+/_skadi_temp/
