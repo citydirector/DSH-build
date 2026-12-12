@@ -9,7 +9,6 @@
 //   6. 数据面：产物不含 data/
 //
 // 用法: node verify-desktop.mjs [--dir <staged package>]
-import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -17,6 +16,7 @@ import { parseArgs } from 'node:util'
 // 平台原生包名带工具链后缀（-msvc / -gnu），共用补丁脚本里的词表匹配，免得两处各写一套
 import { matchesPlatformName } from './patch-desktop-computer-use.mjs'
 import { verifyInstalled } from './cua-helper.mjs'
+import { checkAnimatorBinary } from './cua-animator.mjs'
 // browser-use 那族要断言的包名同样从补丁脚本取（换提供方时只改补丁脚本的 PROVIDER 一处）
 import { RUNTIME_PACKAGES as BROWSER_USE_PACKAGES } from './patch-desktop-browser-use.mjs'
 // asar 格式与重打包工具共用同一份实现（头部 pickle / 数据区起点 / 块间无对齐填充）
@@ -42,22 +42,14 @@ export const ANIMATIONS_PACKAGE = 'dsh/node_modules/@deepseek-ai/dsh-cua-animati
 export function checkAnimator(unpackedRoot, asarPaths, target = 'win32-x64') {
   const manifest = ANIMATIONS_PACKAGE + '/package.json'
   if (!asarPaths.includes(manifest) && !existsSync(join(unpackedRoot, manifest))) return []
-  const directory = join(unpackedRoot, ANIMATIONS_PACKAGE, 'native/bin', target)
-  const exe = join(directory, 'dsh-cua-animator.exe')
-  const recordPath = join(directory, 'dsh-cua-animator.json')
   const label = `computer-use: CUA 动画器 native/bin/${target} 已 unpack 且与构建记录一致`
-  if (!existsSync(exe)) {
-    const inAsar = asarPaths.includes(`${ANIMATIONS_PACKAGE}/native/bin/${target}/dsh-cua-animator.exe`)
-    return [{ ok: false, label, detail: inAsar ? '只留在 asar 里 → 进程起不来' : '缺 dsh-cua-animator.exe（插件会静默不画动画）' }]
+  const exe = join(unpackedRoot, ANIMATIONS_PACKAGE, 'native/bin', target, 'dsh-cua-animator.exe')
+  if (!existsSync(exe) && asarPaths.includes(`${ANIMATIONS_PACKAGE}/native/bin/${target}/dsh-cua-animator.exe`)) {
+    return [{ ok: false, label, detail: '只留在 asar 里 → 进程起不来' }]
   }
-  if (!existsSync(recordPath)) return [{ ok: false, label, detail: '缺 dsh-cua-animator.json' }]
-  let record
-  try { record = JSON.parse(readFileSync(recordPath, 'utf8')) } catch { return [{ ok: false, label, detail: 'dsh-cua-animator.json 不是 JSON' }] }
-  const sha256 = createHash('sha256').update(readFileSync(exe)).digest('hex')
-  if (record?.platform !== target || record?.sha256 !== sha256) {
-    return [{ ok: false, label, detail: `记录 ${String(record?.platform)}/${String(record?.sha256).slice(0, 12)} 与 exe ${target}/${sha256.slice(0, 12)} 不符` }]
-  }
-  return [{ ok: true, label }]
+  // 记录 / sha256 / PE 架构的判据与便携版共用一份（cua-animator.mjs）
+  const result = checkAnimatorBinary(join(unpackedRoot, ANIMATIONS_PACKAGE), target)
+  return [result.ok ? { ok: true, label } : { ok: false, label, detail: result.detail }]
 }
 
 function main() {

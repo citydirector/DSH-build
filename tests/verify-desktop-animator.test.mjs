@@ -9,11 +9,20 @@ import { ANIMATIONS_PACKAGE, checkAnimator } from '../portable/verify-desktop.mj
 
 const BIN = `${ANIMATIONS_PACKAGE}/native/bin/win32-x64`
 
-function makeUnpacked(record) {
+/** 最小 PE：MZ + e_lfanew → 'PE\0\0' + 机器类型。 */
+function fakePe(machine = 0x8664) {
+  const bytes = Buffer.alloc(128)
+  bytes.writeUInt16LE(0x5a4d, 0)
+  bytes.writeUInt32LE(64, 0x3c)
+  bytes.writeUInt32LE(0x4550, 64)
+  bytes.writeUInt16LE(machine, 68)
+  return bytes
+}
+
+function makeUnpacked(record, bytes = fakePe()) {
   const root = mkdtempSync(join(tmpdir(), 'dsh-verify-animator-'))
   const directory = join(root, BIN)
   mkdirSync(directory, { recursive: true })
-  const bytes = Buffer.from('MZ fake animator')
   writeFileSync(join(directory, 'dsh-cua-animator.exe'), bytes)
   const sha256 = createHash('sha256').update(bytes).digest('hex')
   if (record !== null) writeFileSync(join(directory, 'dsh-cua-animator.json'), JSON.stringify(record ?? { platform: 'win32-x64', sha256 }) + '\n')
@@ -29,6 +38,15 @@ test('动画器：已 unpack 且与构建记录一致 → 通过', () => {
   try {
     const [result] = checkAnimator(root, [`${ANIMATIONS_PACKAGE}/package.json`])
     assert.equal(result.ok, true)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('动画器：记录一致但 PE 架构不对 → 失败', () => {
+  const root = makeUnpacked(undefined, fakePe(0xaa64))
+  try {
+    const [result] = checkAnimator(root, [`${ANIMATIONS_PACKAGE}/package.json`])
+    assert.equal(result.ok, false)
+    assert.match(result.detail, /PE/u)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 

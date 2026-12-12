@@ -62,3 +62,9 @@ if ($env:UPSTREAM_SHA -and $helper.commit -ne $env:UPSTREAM_SHA) {
 $helperFiles = @($helper.files.PSObject.Properties).Count
 Write-Host ("helper 已随包（$helperFiles 个文件，architecture $($helper.architecture)，buildKey $($helper.buildKey)）")
 Assert-Declared 'cua-chain' @('@deepseek-ai/dsh-cua-bundle', '@deepseek-ai/dsh-cua', '@deepseek-ai/dsh-cua-windows', '@deepseek-ai/dsh-computer-use')
+
+# --- CUA 动画器：插件包在 → exe + 构建记录必须在且一致（sha256 / PE x64）；dsh-cua-bundle 依赖插件而插件缺席也算失败。
+# 插件找不到 exe 时静默不注册，所以这里是唯一会喊出来的地方。
+$animatorVerify = @('_build_repo\portable\cua-animator.mjs', 'verify', '--app', 'portable\app')
+node @animatorVerify
+if ($LASTEXITCODE -ne 0) { throw "CUA 动画器缺失或与构建记录不符（见上一行）" }

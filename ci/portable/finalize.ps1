@@ -22,4 +22,26 @@ if (Test-Path $profileJson) {
 # 3. 冒烟测试会留下 data/（含会话 grant、匿名 id、workspace 状态），不进发行包。
 #    _smoke*.log 在 portable/ 之外，无需额外排除。
 Remove-Item portable\data -Recurse -Force -ErrorAction SilentlyContinue
-Compress-Archive -Path portable\* -DestinationPath "dsh-portable-win64-$env:SHORT_SHA.zip"
+# 4. 打包前再复核一次 CUA 动画器（冒烟之后，任何一步把它搬走 / 改坏都在这里失败）。
+$animatorVerify = @('_build_repo\portable\cua-animator.mjs', 'verify', '--app', 'portable\app')
+node @animatorVerify
+if ($LASTEXITCODE -ne 0) { throw "CUA 动画器缺失或与构建记录不符（见上一行）" }
+
+$zipName = "dsh-portable-win64-$env:SHORT_SHA.zip"
+Compress-Archive -Path portable\* -DestinationPath $zipName
+
+# 5. 从成品 zip 里列出动画器目录：exe 必须真在 zip 里（日志里留证据）。插件包不在运行时树里时不要求。
+if (Test-Path 'portable\app\node_modules\@deepseek-ai\dsh-cua-animations\package.json') {
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zipName).Path)
+  try {
+    $prefix = 'app/node_modules/@deepseek-ai/dsh-cua-animations/native/bin/win32-x64/'
+    # 在 Dispose 之前取出名字与大小（条目对象依附于打开的归档）
+    $animatorEntries = @($zip.Entries | ForEach-Object { [pscustomobject]@{ Name = ($_.FullName -replace '\\', '/'); Length = $_.Length } } |
+      Where-Object { $_.Name.StartsWith($prefix) })
+  } finally { $zip.Dispose() }
+  foreach ($entry in $animatorEntries) { Write-Host ("zip: " + $entry.Length + " " + $entry.Name) }
+  if (-not ($animatorEntries | Where-Object { $_.Name -eq ($prefix + 'dsh-cua-animator.exe') })) {
+    throw "zip 里没有 ${prefix}dsh-cua-animator.exe"
+  }
+}

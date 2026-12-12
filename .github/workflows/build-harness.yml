@@ -284,6 +284,12 @@ jobs:
         run: node _build_repo/portable/patch-cua-ui-locate-bridge.mjs --check --root .
       - name: Stage the Windows helper into the upstream tree
         run: node _build_repo/portable/cua-helper.mjs stage --from cua-helper --root . --commit ${{ needs.check.outputs.sha }}
+      # CUA 动画器（上游 cua-animations）是 net48 + C# 14 的 .NET 项目：assemble-runtime 用上游 buildCuaAnimator
+      # 在安装态插件里 dotnet publish 它（build:official 也会在源码树里顺手编一次）。显式装 .NET 10，与 desktop
+      # job 同一条线，不赌 runner 镜像自带的 SDK 版本。
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "10.0.x"
       - name: Install dependencies (hoisted)
         run: pnpm --pm-on-fail=ignore install --frozen-lockfile --config.node-linker=hoisted --config.allowUnusedPatches=true
       - name: Build

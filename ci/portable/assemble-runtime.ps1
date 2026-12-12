@@ -90,6 +90,16 @@ Invoke-Native 'patch-dep' {
     @deepseek-ai/dsh-experimental-browser-use-chrome-devtools-mcp
 }
 
+# 6b. CUA 动画器（边框 / 入场动画 / 虚拟指针，上游 cua-animations）：插件只在
+#     node_modules\@deepseek-ai\dsh-cua-animations\native\bin\win32-x64\dsh-cua-animator.exe 存在时才注册，
+#     而上游包的 files 不含 native/bin、deploy 也就不会带它 → 便携版不编就永远没有动画（且不报错）。
+#     这里调用上游桌面打包 runtime:cua-animator 步骤的同一个函数（apps/desktop/scripts/build-cua-animator.ts
+#     的 buildCuaAnimator），以 portable\app 为运行时根：在安装态插件里跑它的 native/build.mjs（dotnet publish，
+#     需 .NET 10 SDK，workflow 里装了），按 dsh-cua-animator.json 核对 sha256 与 PE 架构；之后本仓再独立复核。
+#     放在瘦身（第 5 步）之后：构建只用 Node 内置模块与 dotnet，不受删掉的 build 工具影响。
+$animatorArgs = @('_build_repo\portable\cua-animator.mjs', 'build', '--root', '.', '--app', 'portable\app')
+Invoke-Native 'cua-animator build' { node @animatorArgs }
+
 # 7. 插件随版本刷新：update.exe 在覆盖前后调用 plugin-refresh.mjs（见脚本头注释）；
 #    dsh-plugin-cli.mjs 是 `dsh plugin ...` 的入口，把随包 pnpm 交给上游 CLI —— 便携版不在 PATH 上放
 #    pnpm，直接跑 lib/bin.js 的插件命令一律 "pnpm was not found"。pnpm 取上游根 devDependency
