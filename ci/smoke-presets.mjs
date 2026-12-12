@@ -76,7 +76,9 @@ async function main() {
   })
   if (!values.app) { console.error('用法: smoke-presets.mjs --app <运行时根> [--node <node>] [--home <DSH_HOME>]'); return 2 }
   const appDir = resolve(values.app)
-  const node = values.node
+  // --node 可能是相对路径（ps1 里传 portable\node\node.exe），而子进程 cwd 是 appDir：
+  // 带路径分隔符的先按调用方 cwd 解析成绝对路径；裸命令名（node）照旧走 PATH。
+  const node = /[\\/]/.test(values.node) ? resolve(values.node) : values.node
   const scratch = mkdtempSync(join(tmpdir(), 'dsh-preset-smoke-'))
   const home = values.home ? resolve(values.home) : join(scratch, 'home')
   const workspace = join(scratch, 'workspace')
@@ -92,7 +94,11 @@ async function main() {
   let err = ''
   child.stdout.on('data', d => { out += d })
   child.stderr.on('data', d => { err += d })
-  const exited = new Promise(r => child.on('exit', code => r(code)))
+  const exited = new Promise(r => {
+    child.on('exit', code => r(code))
+    // spawn 失败（ENOENT 等）只发 'error' 不发 'exit'：不接住会变成未处理异常，掩盖真正的冒烟结论
+    child.on('error', e => { err += `spawn 失败: ${e.message}\n`; r(-1) })
+  })
 
   const failures = []
   const neverStarted = new Map()
