@@ -431,6 +431,17 @@ jobs:
           # 产物另有 verify-desktop.mjs 静态验收，故这里不开启。
           DSH_DESKTOP_RUN_PACKAGED_SMOKE: "0"
         run: node _build_repo/portable/build-desktop.mjs
+      # 运行时冒烟：用打包好的 Electron 按主进程的方式起 Desktop Host，对每个内置预设各建一次会话；
+      # 另以只告警的方式装 Skadi 套件、再经目录联接的 DSH_HOME 各跑一次（verify-desktop 只是静态核对）。
+      - name: Smoke test (desktop host creates sessions)
+        run: _build_repo/ci/desktop/smoke-presets.ps1
+      - name: Upload desktop smoke log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: smoke-desktop-error
+          path: _smoke-desktop*.log
+          retention-days: 3
       - uses: actions/upload-artifact@v7
         with:
           name: dsh-desktop-win64
