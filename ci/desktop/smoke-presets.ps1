@@ -37,7 +37,7 @@ try {
   & node _build_repo\ci\smoke-desktop-presets.mjs --init-only --home $skadiHome
   $env:DSH_HOME = $skadiHome
   $env:npm_config_store_dir = Join-Path $root 'store'
-  & $cli plugin --profile desktop add 'github:citydirector/dsh-skadi-presets#v0.1.3' 'github:citydirector/dsh-skadi#v0.3.5' --ignore-scripts *>&1 | Tee-Object -FilePath $skadiLog
+  & $cli plugin --profile desktop add 'github:citydirector/dsh-skadi-presets' 'github:citydirector/dsh-skadi' --ignore-scripts *>&1 | Tee-Object -FilePath $skadiLog
   $added = $LASTEXITCODE
   $env:DSH_HOME = $savedHome
   if ($added -ne 0) {
@@ -45,7 +45,7 @@ try {
   } else {
     Get-Content (Join-Path $skadiHome 'profiles\desktop\package.json') | Tee-Object -FilePath $skadiLog -Append
     & node _build_repo\ci\smoke-desktop-presets.mjs --node $exe --runtime $runtime --home $skadiHome --expect 'skadi,skadi-ptc' *>&1 | Tee-Object -FilePath $skadiLog -Append
-    if ($LASTEXITCODE -ne 0) { Write-Host "::warning::桌面版 Skadi 诊断：装上 dsh-skadi-presets v0.1.3 + dsh-skadi v0.3.5 后有预设挂载失败或建会话失败（退出码 $LASTEXITCODE），详见上方输出" }
+    if ($LASTEXITCODE -ne 0) { Write-Host "::warning::桌面版 Skadi 诊断：装上 dsh-skadi-presets + dsh-skadi（main）后有预设挂载失败或建会话失败（退出码 $LASTEXITCODE），详见上方输出" }
     else { Write-Host '桌面版 Skadi 诊断通过：全新 home 装上 Skadi 套件后全部预设可建会话' }
 
     # 同一个 home 挂到目录联接后面（Andrew：D:\dsh-desktop\data -> D:\dsh-portable\data）

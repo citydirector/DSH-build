@@ -29,12 +29,12 @@ $env:DSH_HOME = $skadiHome
 $env:npm_config_store_dir = Join-Path $skadiRoot 'store'
 $skadiLog = '_smoke-skadi.log'
 try {
-  & portable\node\node.exe portable\app\dsh-plugin-cli.mjs plugin --profile web add 'github:citydirector/dsh-skadi-presets#v0.1.3' 'github:citydirector/dsh-skadi#v0.3.5' --ignore-scripts *>&1 | Tee-Object -FilePath $skadiLog
+  & portable\node\node.exe portable\app\dsh-plugin-cli.mjs plugin --profile web add 'github:citydirector/dsh-skadi-presets' 'github:citydirector/dsh-skadi' --ignore-scripts *>&1 | Tee-Object -FilePath $skadiLog
   if ($LASTEXITCODE -ne 0) {
     Write-Host "::warning::Skadi 诊断：dsh plugin add 失败（退出码 $LASTEXITCODE），跳过"
   } else {
     & portable\node\node.exe _build_repo\ci\smoke-presets.mjs --app portable\app --home $skadiHome *>&1 | Tee-Object -FilePath $skadiLog -Append
-    if ($LASTEXITCODE -ne 0) { Write-Host "::warning::Skadi 诊断：装上 dsh-skadi-presets v0.1.3 + dsh-skadi v0.3.5 后有预设挂载失败或建会话失败（退出码 $LASTEXITCODE），详见上方输出" }
+    if ($LASTEXITCODE -ne 0) { Write-Host "::warning::Skadi 诊断：装上 dsh-skadi-presets + dsh-skadi（main）后有预设挂载失败或建会话失败（退出码 $LASTEXITCODE），详见上方输出" }
     else { Write-Host 'Skadi 诊断通过：Windows 全新 home 装上 Skadi 套件后全部预设可建会话' }
   }
 } catch {
