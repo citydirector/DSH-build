@@ -3,24 +3,29 @@
 // Why：上游 cua-windows 在安装态只 access() native/bin/win-<arch>/dsh-cua-windows.exe，从不编译，
 // 所以 helper 必须在构建期产好、随包发行（用户机器没有 .NET SDK）。
 //
-// 上游怎么做（853e0ed004 / 8ccc2e6b92 起，0.3.0-alpha.1 仍如此）：
+// 上游怎么做（853e0ed004 / 8ccc2e6b92 起；9e7a095 仍如此）：
 //   - 构建：.github/workflows/cua-helper-package-windows.yml —— locked restore + Protocol.Tests →
 //     `dotnet publish` win-x64 → 写 cua-helper.json（schemaVersion 1，files 逐文件 SHA256，
 //     buildKey = sha256("<commit>\n<sdk>\nwin-x64")）→ 压 zip 并检查根条目。
+//     上游后来加了 Windows 签名：签名专用步骤带 `if: inputs.sign`，buildKey 改由「Record Windows CUA
+//     helper build inputs」算好写进 step output，「Add helper metadata」经 env 读 CUA_BUILD_KEY / SIGNED。
 //   - 暂存：release-publish.yml 的「Stage Windows CUA helper」—— 解到一个**原本不存在**的
-//     packages/experimental/cua-windows/native/bin/win-x64，再确认 exe 在。
+//     <CUA 分组>/cua-windows/native/bin/win-x64，再确认 exe 在。分组目录见 lib/cua-layout.mjs
+//     （51a46e154 起是 packages/computer-use，更早是 packages/experimental）。
 //   - scripts/cua-helper/{stage,verify-tarball,payload,select-artifact,build-inputs,package}.ts
 //     只处理 macOS（schemaVersion 2、darwin-arm64/x64 两份公证 .app、teamId），喂 Windows payload
 //     会直接被拒，所以 Windows 这条线上游**没有** TS 版 stage/verify。
 //
 // 本文件因此不再自己维护一套 publish 逻辑：`build` 从上游 checkout 里读出那份 workflow 的 run 块，
-// 原样交给 pwsh 执行（上游改步骤我们自动跟上；步骤名对不上就大声失败）。`stage` 复刻上游 release
-// 的暂存语义；剩下的 verify / install / verify-install / verify-tarball 只是按上游 cua-helper.json
-// 核对整树（上游对 Windows 只查 exe 在不在，npm tarball 与便携版的安装态没有任何校验）。
+// 按「不签名」（inputs.sign = false）的走法原样交给 pwsh 执行：签名专用步骤跳过，step output 与
+// GITHUB_ENV 在步骤间照 GitHub 的语义传递。要执行的步骤名对不上、出现看不懂的 if 或 env 表达式，
+// 都大声失败。`stage` 复刻上游 release 的暂存语义；剩下的 verify / install / verify-install /
+// verify-tarball 只是按上游 cua-helper.json 核对整树（上游对 Windows 只查 exe 在不在，npm tarball
+// 与便携版的安装态没有任何校验）。
 //
 //   node cua-helper.mjs build --root <upstream> --commit <sha> [--out <dir>]
 //   node cua-helper.mjs stage --from <payload-dir> --root <upstream> --commit <sha>
-//   node cua-helper.mjs install --from <payload-dir> --package <安装态包目录> --commit <sha>
+//   node cua-helper.mjs install (--from <payload-dir> | --root <upstream>) --package <安装态包目录> --commit <sha>
 //   node cua-helper.mjs verify --root <upstream> --commit <sha>
 //   node cua-helper.mjs verify-install --package <dsh-cua-windows 包目录> --commit <sha>
 //   node cua-helper.mjs verify-tarball --tarball <tgz> --commit <sha>
@@ -33,23 +38,37 @@ import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 
+import { resolveCuaGroup } from './lib/cua-layout.mjs'
+
 export const MANIFEST_NAME = 'cua-helper.json'
 export const SCHEMA_VERSION = 1
 export const PLATFORM = 'windows'
 export const DEFAULT_ARCHITECTURE = 'x64'
 export const SUPPORTED_ARCHITECTURES = ['x64', 'arm64']
-export const PROVIDER_PACKAGE = 'packages/experimental/cua-windows'
 export const HELPER_EXECUTABLE = 'dsh-cua-windows.exe'
 /** 签名状态词表，与上游 workflow 的注释一致（signing is an enum: unsigned or authenticode）。 */
 export const SIGNING_KINDS = ['unsigned', 'authenticode']
 
-/** 上游 Windows helper 打包 workflow，及其中我们按顺序执行的 run 步骤（名字必须逐字对上）。 */
+/** 上游 Windows helper 打包 workflow。 */
 export const UPSTREAM_WORKFLOW = '.github/workflows/cua-helper-package-windows.yml'
-export const UPSTREAM_STEPS = [
-  'Restore locked Windows helper and run protocol checks',
-  'Publish Windows CUA helper',
-  'Add helper metadata',
-  'Archive publish output',
+/**
+ * 不签名构建时实际执行的 run 步骤，名字与顺序必须逐字等于其中一种：
+ * 现行（9e7a095）先单独记录 buildKey；旧版（bb6cdc3 及更早）在「Add helper metadata」里自己算。
+ */
+export const UPSTREAM_STEP_SETS = [
+  [
+    'Record Windows CUA helper build inputs',
+    'Restore locked Windows helper and run protocol checks',
+    'Publish Windows CUA helper',
+    'Add helper metadata',
+    'Archive publish output',
+  ],
+  [
+    'Restore locked Windows helper and run protocol checks',
+    'Publish Windows CUA helper',
+    'Add helper metadata',
+    'Archive publish output',
+  ],
 ]
 /** 上游 workflow 写死的输出目录（相对上游根）。 */
 export const UPSTREAM_OUTPUT = 'dist/cua-helper-win-x64'
@@ -63,9 +82,9 @@ export function sha256File(path) {
  * 从上游 workflow 文本里取出 package job 的 run 步骤（按出现顺序）。
  *
  * 只认这份文件实际用到的两种块标量：`run: |`（保留换行）与 `run: >-`（行折叠成空格）。
- * run 块里出现 `${{ }}` 就失败：表达式只有 GitHub 能求值，原样交给 pwsh 会静默跑错。
+ * 同时读出 id、if、working-directory、shell、continue-on-error，交给 upstreamBuildSteps 判定。
  * @param {string} text - workflow 全文。
- * @returns {{ name: string, run: string, env: Record<string, string> }[]}
+ * @returns {{ name: string, run: string, env: Record<string, string>, id?: string, if?: string, options: Record<string, string> }[]}
  */
 export function extractRunSteps(text) {
   const lines = text.replace(/\r\n/gu, '\n').split('\n')
@@ -75,15 +94,18 @@ export function extractRunSteps(text) {
     const line = lines[index]
     const step = /^(\s*)- (?:name|uses): ?(.*)$/u.exec(line)
     if (step !== null) {
-      current = { indent: step[1].length, name: line.includes('- name:') ? step[2].trim() : '', run: undefined, env: {} }
+      current = { indent: step[1].length, name: line.includes('- name:') ? step[2].trim() : '', run: undefined, env: {}, id: undefined, if: undefined, options: {} }
       steps.push(current)
       continue
     }
     if (current === undefined) continue
     const keyIndent = current.indent + 2
-    const key = new RegExp(`^ {${keyIndent}}(name|run|env|id|uses|with|shell|if): ?(.*)$`, 'u').exec(line)
+    const key = new RegExp(`^ {${keyIndent}}(name|run|env|id|uses|with|shell|if|working-directory|continue-on-error|timeout-minutes): ?(.*)$`, 'u').exec(line)
     if (key === null) continue
     if (key[1] === 'name') current.name = key[2].trim()
+    if (key[1] === 'id') current.id = key[2].trim()
+    if (key[1] === 'if') current.if = key[2].trim()
+    if (['shell', 'working-directory', 'continue-on-error', 'timeout-minutes'].includes(key[1])) current.options[key[1]] = key[2].trim()
     if (key[1] === 'env') {
       for (let cursor = index + 1; cursor < lines.length; cursor += 1) {
         const entry = new RegExp(`^ {${keyIndent + 2}}([A-Za-z_][\\w]*): ?(.*)$`, 'u').exec(lines[cursor])
@@ -109,27 +131,108 @@ export function extractRunSteps(text) {
       current.run = style === '|' ? body.join('\n') + '\n' : body.join(' ')
     }
   }
-  return steps.filter((entry) => entry.run !== undefined).map(({ name, run, env }) => ({ name, run, env }))
+  return steps.filter((entry) => entry.run !== undefined).map(({ name, run, env, id, if: condition, options }) => ({ name, run, env, id, if: condition, options }))
+}
+
+/** 只在签名时运行的步骤：`if: inputs.sign` 或 `if: inputs.sign && …`。不签名时恒为假。 */
+const SIGNING_ONLY = /^inputs\.sign(?:\s*&&.*)?$/u
+/** `steps.<id>.outputs.<key> == ''`：引用的步骤被跳过时没有输出，恒为真。 */
+const OUTPUT_EMPTY = /^steps\.([\w-]+)\.outputs\.([\w-]+) == ''$/u
+/** env 里我们能照样提供的三种表达式。 */
+const ENV_GITHUB_SHA = /^\$\{\{ github\.sha \}\}$/u
+const ENV_STEP_OUTPUT = /^\$\{\{ steps\.([\w-]+)\.outputs\.([\w-]+) \}\}$/u
+const ENV_STEP_SUCCEEDED = /^\$\{\{ steps\.([\w-]+)\.outcome == 'success' \}\}$/u
+
+/**
+ * 按「不签名」的走法规划要执行的步骤（名字与顺序必须等于 UPSTREAM_STEP_SETS 之一）。
+ *
+ * 每步的 env 先解析成绑定：`commit`（GITHUB_SHA）、`output`（前面某个已执行步骤写进 GITHUB_OUTPUT 的值）、
+ * `literal`（被跳过步骤的 outcome == 'success'，恒为 'false'；已执行步骤失败会中止构建，所以恒为 'true'）。
+ * 其余表达式、看不懂的 if、run 里的 `${{ }}`、以及我们不模拟的 working-directory / shell /
+ * continue-on-error / timeout-minutes，一律报错。
+ * @param {string} text - 上游 workflow 全文。
+ * @returns {{ name: string, run: string, id?: string, bindings: Record<string, { kind: 'commit' } | { kind: 'output', step: string, key: string } | { kind: 'literal', value: string }> }[]}
+ */
+export function upstreamBuildSteps(text) {
+  const skipped = new Set()
+  const executed = new Set()
+  const plan = []
+  for (const step of extractRunSteps(text)) {
+    let runs
+    if (step.if === undefined) runs = true
+    else if (SIGNING_ONLY.test(step.if)) runs = false
+    else {
+      const output = OUTPUT_EMPTY.exec(step.if)
+      if (output === null || !skipped.has(output[1])) {
+        throw new Error(`cua-helper: 上游步骤「${step.name}」的条件 if: ${step.if} 不在本执行器能判定的范围内（只认 inputs.sign… 与被跳过步骤的 outputs.x == ''）`)
+      }
+      runs = true
+    }
+    if (!runs) {
+      if (step.id !== undefined) skipped.add(step.id)
+      continue
+    }
+    if (step.run.includes('${{')) throw new Error(`cua-helper: 上游步骤「${step.name}」的 run 里有 GitHub 表达式，不能脱离 Actions 执行`)
+    for (const option of Object.keys(step.options)) {
+      throw new Error(`cua-helper: 上游步骤「${step.name}」设了 ${option}: ${step.options[option]}，本执行器不模拟它`)
+    }
+    const bindings = {}
+    for (const [name, value] of Object.entries(step.env)) {
+      const output = ENV_STEP_OUTPUT.exec(value)
+      const outcome = ENV_STEP_SUCCEEDED.exec(value)
+      if (ENV_GITHUB_SHA.test(value)) bindings[name] = { kind: 'commit' }
+      else if (output !== null && executed.has(output[1])) bindings[name] = { kind: 'output', step: output[1], key: output[2] }
+      else if (outcome !== null && (executed.has(outcome[1]) || skipped.has(outcome[1]))) bindings[name] = { kind: 'literal', value: String(executed.has(outcome[1])) }
+      else throw new Error(`cua-helper: 上游步骤「${step.name}」需要环境变量 ${name}=${value}，我们无法照样提供`)
+    }
+    if (step.id !== undefined) executed.add(step.id)
+    plan.push({ name: step.name, run: step.run, env: step.env, id: step.id, bindings })
+  }
+  const names = plan.map((step) => step.name)
+  if (!UPSTREAM_STEP_SETS.some((set) => JSON.stringify(set) === JSON.stringify(names))) {
+    const expected = UPSTREAM_STEP_SETS.map((set) => set.join(' → ')).join('\n  或   ')
+    throw new Error(`cua-helper: 上游 ${UPSTREAM_WORKFLOW} 的 run 步骤变了（上游改了打包流程？）\n  期望 ${expected}\n  实际 ${names.join(' → ')}`)
+  }
+  return plan
 }
 
 /**
- * 取出我们要执行的那几步（顺序与名字都必须与 UPSTREAM_STEPS 一致）。
- * @param {string} text - 上游 workflow 全文。
+ * 解析 GITHUB_OUTPUT / GITHUB_ENV 文件：`name=value` 行，以及 `name<<DELIM` … `DELIM` 多行值。
+ * 空行忽略；看不懂的行与没闭合的多行值报错（静默丢值会让后面的步骤拿到空串）。
+ * @param {string} text - 文件全文。
+ * @returns {Record<string, string>}
  */
-export function upstreamBuildSteps(text) {
-  const all = extractRunSteps(text)
-  const names = all.map((step) => step.name)
-  if (JSON.stringify(names) !== JSON.stringify(UPSTREAM_STEPS)) {
-    throw new Error(`cua-helper: 上游 ${UPSTREAM_WORKFLOW} 的 run 步骤变了（上游改了打包流程？）\n  期望 ${UPSTREAM_STEPS.join(' → ')}\n  实际 ${names.join(' → ')}`)
-  }
-  for (const step of all) {
-    if (step.run.includes('${{')) throw new Error(`cua-helper: 上游步骤「${step.name}」的 run 里有 GitHub 表达式，不能脱离 Actions 执行`)
-    for (const [name, value] of Object.entries(step.env)) {
-      // 只放行我们能如实提供的值：GITHUB_SHA（= 本次上游提交）。
-      if (!(name === 'GITHUB_SHA' && value === '${{ github.sha }}')) throw new Error(`cua-helper: 上游步骤「${step.name}」需要环境变量 ${name}=${value}，我们无法照样提供`)
+export function parseCommandFile(text) {
+  const values = {}
+  const lines = text.replace(/^\uFEFF/u, '').replace(/\r\n/gu, '\n').split('\n')
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]
+    if (line === '') continue
+    const equals = line.indexOf('=')
+    const heredoc = line.indexOf('<<')
+    if (heredoc > 0 && (equals < 0 || heredoc < equals)) {
+      const name = line.slice(0, heredoc)
+      const delimiter = line.slice(heredoc + 2)
+      const body = []
+      index += 1
+      while (index < lines.length && lines[index] !== delimiter) body.push(lines[index++])
+      if (index >= lines.length) throw new Error(`cua-helper: ${name} 的多行值没有以 ${delimiter} 结束`)
+      values[name] = body.join('\n')
+      continue
     }
+    if (equals <= 0) throw new Error(`cua-helper: 看不懂的命令文件行：${line}`)
+    values[line.slice(0, equals)] = line.slice(equals + 1)
   }
-  return all
+  return values
+}
+
+/** 把 upstreamBuildSteps 的绑定求成具体值。 */
+function bindingValue(stepName, name, binding, { commit, outputs }) {
+  if (binding.kind === 'commit') return commit
+  if (binding.kind === 'literal') return binding.value
+  const value = outputs[binding.step]?.[binding.key]
+  if (value === undefined) throw new Error(`cua-helper: 上游步骤「${stepName}」要用 ${name} = steps.${binding.step}.outputs.${binding.key}，但那一步没有写这个输出`)
+  return value
 }
 
 function run(what, command, args, options = {}) {
@@ -153,17 +256,25 @@ export function buildHelper({ root, commit, out }) {
   rmSync(output + '.zip', { force: true })
   const scratch = mkdtempSync(join(tmpdir(), 'cua-helper-steps-'))
   try {
-    const githubOutput = join(scratch, 'github-output')
-    writeFileSync(githubOutput, '')
+    const outputs = {}
+    const exported = {}
     steps.forEach((step, index) => {
       console.log(`== cua-helper: 上游步骤 ${index + 1}/${steps.length}「${step.name}」`)
+      const githubOutput = join(scratch, `output-${index + 1}`)
+      const githubEnv = join(scratch, `env-${index + 1}`)
+      writeFileSync(githubOutput, '')
+      writeFileSync(githubEnv, '')
+      const stepEnv = {}
+      for (const [name, binding] of Object.entries(step.bindings)) stepEnv[name] = bindingValue(step.name, name, binding, { commit, outputs })
       const script = join(scratch, `step-${index + 1}.ps1`)
       // GitHub 对 pwsh 的 run 也是先写成脚本、以 `& { … }` 外加 $ErrorActionPreference=Stop 执行，并在末尾检查 $LASTEXITCODE。
       writeFileSync(script, "$ErrorActionPreference = 'stop'\n" + step.run + '\nif ((Test-Path -LiteralPath variable:/LASTEXITCODE)) { exit $LASTEXITCODE }\n')
       run(`上游步骤「${step.name}」`, 'pwsh', ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', script], {
         cwd: upstream,
-        env: { ...process.env, GITHUB_SHA: commit, GITHUB_OUTPUT: githubOutput },
+        env: { ...process.env, ...exported, GITHUB_SHA: commit, GITHUB_OUTPUT: githubOutput, GITHUB_ENV: githubEnv, ...stepEnv },
       })
+      if (step.id !== undefined) outputs[step.id] = parseCommandFile(readFileSync(githubOutput, 'utf8'))
+      Object.assign(exported, parseCommandFile(readFileSync(githubEnv, 'utf8')))
     })
   } finally {
     rmSync(scratch, { recursive: true, force: true })
@@ -269,9 +380,14 @@ export function helperDirectoryName(architecture) {
   return `win-${architecture}`
 }
 
+/** 上游树里 cua-windows 包的位置（相对上游根、斜杠分隔），按 lib/cua-layout.mjs 认出的布局。 */
+export function providerPackage(root) {
+  return `${resolveCuaGroup(root)}/cua-windows`
+}
+
 /** 上游树里 helper 应放的位置。 */
 export function sourceHelperDirectory(root, architecture = DEFAULT_ARCHITECTURE) {
-  return join(resolve(root), PROVIDER_PACKAGE, 'native', 'bin', helperDirectoryName(architecture))
+  return join(resolve(root), ...providerPackage(root).split('/'), 'native', 'bin', helperDirectoryName(architecture))
 }
 
 /** 读取上游根 package.json 的版本号。 */
@@ -481,7 +597,10 @@ export function main(argv = process.argv.slice(2)) {
       return 0
     }
     case 'install': {
-      const result = installPayload(requireOption(options, 'from'), requireOption(options, 'package'), expect)
+      // --root：来源取上游树里已 stage 好的 helper（便携版组装用），省得调用方自己拼布局相关的路径。
+      if (options.from !== undefined && options.root !== undefined) throw new Error('cua-helper: install 只能给 --from 或 --root 其一')
+      const from = options.root !== undefined ? sourceHelperDirectory(options.root, architecture) : requireOption(options, 'from')
+      const result = installPayload(from, requireOption(options, 'package'), expect)
       console.log(`cua-helper: installed ${result.manifest.architecture} helper → ${result.directory}${result.changed ? '' : '（已是最新，未写盘）'}`)
       return 0
     }

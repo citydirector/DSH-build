@@ -9,6 +9,8 @@
  *     不存在时跳过并在输出里说明原因（不假绿）；CI 用 `UI_LOCATE_UPSTREAM=${{ github.workspace }}`。
  *   - 四类污染都要被指出来：多余文件、注入标识、文件缺失。
  *   - CLI 退出码：干净 0、污染 1；`--digest` 明确报错。
+ *   - 布局：上游 51a46e154 起 CUA 在 packages/computer-use/，更早在 packages/experimental/；两种都要认，
+ *     显式给了 UI_LOCATE_UPSTREAM 却认不出布局时必须失败，不能退化成「缺树=跳过」。
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -17,6 +19,7 @@ import { spawnSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { resolveCuaGroup } from '../portable/lib/cua-layout.mjs'
 import { checkUpstream } from '../portable/patch-cua-ui-locate-bridge.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -24,21 +27,30 @@ const REPO = dirname(HERE)
 const CLI = join(REPO, 'portable', 'patch-cua-ui-locate-bridge.mjs')
 const UPSTREAM = process.env.UI_LOCATE_UPSTREAM ?? 'D:\\DSHWorkspace\\ui-locate\\_skadi_temp\\computer-use-audit\\upstream'
 
-const CUA = 'packages/experimental/cua'
-const WINDOWS = 'packages/experimental/cua-windows'
-const haveUpstream = existsSync(join(UPSTREAM, CUA, 'src', 'index.ts')) && existsSync(join(UPSTREAM, WINDOWS, 'native', 'entry', 'Input.cs'))
+const GROUP = (() => {
+  try {
+    return resolveCuaGroup(UPSTREAM)
+  } catch {
+    // 认不出布局：下面的用例按「缺树」跳过；显式给了 UI_LOCATE_UPSTREAM 时由专门的用例失败
+    return undefined
+  }
+})()
+const CUA = `${GROUP}/cua`
+const WINDOWS = `${GROUP}/cua-windows`
+const haveUpstream = GROUP !== undefined && existsSync(join(UPSTREAM, CUA, 'src', 'index.ts')) && existsSync(join(UPSTREAM, WINDOWS, 'native', 'entry', 'Input.cs'))
 const missingUpstream = `上游 checkout 不在：${UPSTREAM}（设 UI_LOCATE_UPSTREAM 指向固定上游再跑；缺树=跳过，不假绿）`
 
 /**
  * 只把脚本会读的两棵子树 + 根 package.json 拷进临时镜像。
  * 全树没必要（上游几万文件），而脚本也只读这些。
  */
-function mirror(t) {
+function mirror(t, group = GROUP) {
+  mkdirSync(join(REPO, '_skadi_temp'), { recursive: true })
   const root = mkdtempSync(join(REPO, '_skadi_temp', 'cua-bridge-'))
-  mkdirSync(join(root, 'packages', 'experimental'), { recursive: true })
-  cpSync(join(UPSTREAM, CUA), join(root, CUA), { recursive: true })
-  cpSync(join(UPSTREAM, WINDOWS, 'native'), join(root, WINDOWS, 'native'), { recursive: true })
-  cpSync(join(UPSTREAM, WINDOWS, 'src'), join(root, WINDOWS, 'src'), { recursive: true })
+  mkdirSync(join(root, ...group.split('/')), { recursive: true })
+  cpSync(join(UPSTREAM, CUA), join(root, group, 'cua'), { recursive: true })
+  cpSync(join(UPSTREAM, WINDOWS, 'native'), join(root, group, 'cua-windows', 'native'), { recursive: true })
+  cpSync(join(UPSTREAM, WINDOWS, 'src'), join(root, group, 'cua-windows', 'src'), { recursive: true })
   cpSync(join(UPSTREAM, 'package.json'), join(root, 'package.json'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   return root
@@ -55,10 +67,30 @@ const spawnBlocked = (() => {
 })()
 
 test('真实固定上游：--check 干净，8 个文件全 pristine', { skip: haveUpstream ? false : missingUpstream }, () => {
-  const { report, problems } = checkUpstream(UPSTREAM)
+  const { group, report, problems } = checkUpstream(UPSTREAM)
+  assert.equal(group, GROUP)
   assert.deepEqual(problems, [], 'pin 的上游不该有任何本地注入残留')
   assert.equal(report.length, 8)
   assert.ok(report.every((line) => line.endsWith(': pristine')), report.join('\n'))
+})
+
+test('显式给了 UI_LOCATE_UPSTREAM 的上游树必须认得出 CUA 布局（不许退化成跳过）', { skip: process.env.UI_LOCATE_UPSTREAM === undefined ? '未设 UI_LOCATE_UPSTREAM' : false }, () => {
+  assert.ok(existsSync(join(UPSTREAM, 'package.json')), `UI_LOCATE_UPSTREAM 不是上游 checkout：${UPSTREAM}`)
+  assert.doesNotThrow(() => resolveCuaGroup(UPSTREAM))
+})
+
+test('新旧两种布局各自审计干净；两种同时存在算污染', { skip: haveUpstream ? false : missingUpstream }, (t) => {
+  const other = GROUP === 'packages/computer-use' ? 'packages/experimental' : 'packages/computer-use'
+  const moved = mirror(t, other)
+  const result = checkUpstream(moved)
+  assert.equal(result.group, other)
+  assert.deepEqual(result.problems, [])
+  assert.ok(result.report.every((line) => line.startsWith(`${other}/`)), result.report.join('\n'))
+  mkdirSync(join(moved, ...GROUP.split('/'), 'cua-windows'), { recursive: true })
+  const both = checkUpstream(moved)
+  assert.equal(both.group, undefined)
+  assert.equal(both.problems.length, 1)
+  assert.match(both.problems[0], /同时有/u)
 })
 
 test('多余文件（本地注入的整份源码）会被指出', { skip: haveUpstream ? false : missingUpstream }, (t) => {

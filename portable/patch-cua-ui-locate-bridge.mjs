@@ -12,42 +12,53 @@
 // buildKey = sha256(commit, sdk, rid)），上游格式里没有摘要字段，也没有消费方；源码身份改由「同一提交 +
 // 构建前审计」保证。传 `--digest` 会明确报错，避免旧调用方静默拿不到值。
 // 兼容：仍接受位置参数（旧调用方），推荐 `--check --root <dir>`。
+//
+// 布局：上游 51a46e154 起 CUA 包在 packages/computer-use/，更早在 packages/experimental/；
+// 由 lib/cua-layout.mjs 按上游树的实际目录选一种，认不出就算污染（exit 1）。
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 
 import { join } from 'node:path'
 
+import { resolveCuaGroup } from './lib/cua-layout.mjs'
+
 const LABEL = 'patch-cua-ui-locate-bridge'
 
-const CUA = 'packages/experimental/cua/src'
-const WINDOWS = 'packages/experimental/cua-windows'
-const NATIVE = 'packages/experimental/cua-windows/native'
-
-/** 本地注入留下的整份文件：上游树里不该出现。 */
-const FORBIDDEN_FILES = [
-  `${CUA}/cua-dispatch.ts`,
-  `${CUA}/cua-dispatch-guard.ts`,
-  `${CUA}/system-input-queue.ts`,
-]
-
 /**
- * 本地注入留下的标识符。每条都经过实测：在干净的 39163dd 上游树上命中数为 0，并在 da0d984（0.2.3-alpha.4）上复核
- * （`_skadi_temp/upstream-pristine`），所以任何一次命中都意味着这棵树被改过。
+ * 某个 CUA 分组目录下要审计的文件。
+ * @param {string} group - 相对上游根的分组目录，如 `packages/computer-use`。
  */
-const FORBIDDEN_MARKERS = [
-  {
-    file: `${CUA}/index.ts`,
-    markers: ['installCuaDispatch', 'systemInputQueue', 'deliveryModes'],
-  },
-  { file: `${CUA}/protocol.ts`, markers: ['deliveryMode'] },
-  { file: `${CUA}/types.ts`, markers: ['deliveryModes'] },
-  { file: `${CUA}/guidance.ts`, markers: ['deliveryMode'] },
-  { file: `${WINDOWS}/src/index.ts`, markers: ['deliveryModes', 'BACKGROUND_UNAVAILABLE'] },
-  { file: `${WINDOWS}/src/guidance.ts`, markers: ['deliveryMode'] },
-  { file: `${NATIVE}/entry/Input.cs`, markers: ['ClickBackground', 'BACKGROUND_UNAVAILABLE'] },
-  // Win32.cs 的 ChildWindowFromPointEx 不再是本地注入标识：上游 5f11c2a（0.2.3-alpha.4，
-  // feat(cua-windows): add background mouse input）自己声明了同名 P/Invoke，继续拦截会误判干净树。
-  { file: `${NATIVE}/entry/DesktopExecutor.cs`, markers: ['deliveryMode'] },
-]
+function auditTargets(group) {
+  const CUA = `${group}/cua/src`
+  const WINDOWS = `${group}/cua-windows`
+  const NATIVE = `${group}/cua-windows/native`
+  return {
+    /** 本地注入留下的整份文件：上游树里不该出现。 */
+    forbiddenFiles: [
+      `${CUA}/cua-dispatch.ts`,
+      `${CUA}/cua-dispatch-guard.ts`,
+      `${CUA}/system-input-queue.ts`,
+    ],
+    /**
+     * 本地注入留下的标识符。每条都经过实测：在干净的 39163dd 上游树上命中数为 0，并在 da0d984（0.2.3-alpha.4）上复核
+     * （`_skadi_temp/upstream-pristine`），所以任何一次命中都意味着这棵树被改过。
+     */
+    forbiddenMarkers: [
+      {
+        file: `${CUA}/index.ts`,
+        markers: ['installCuaDispatch', 'systemInputQueue', 'deliveryModes'],
+      },
+      { file: `${CUA}/protocol.ts`, markers: ['deliveryMode'] },
+      { file: `${CUA}/types.ts`, markers: ['deliveryModes'] },
+      { file: `${CUA}/guidance.ts`, markers: ['deliveryMode'] },
+      { file: `${WINDOWS}/src/index.ts`, markers: ['deliveryModes', 'BACKGROUND_UNAVAILABLE'] },
+      { file: `${WINDOWS}/src/guidance.ts`, markers: ['deliveryMode'] },
+      { file: `${NATIVE}/entry/Input.cs`, markers: ['ClickBackground', 'BACKGROUND_UNAVAILABLE'] },
+      // Win32.cs 的 ChildWindowFromPointEx 不再是本地注入标识：上游 5f11c2a（0.2.3-alpha.4，
+      // feat(cua-windows): add background mouse input）自己声明了同名 P/Invoke，继续拦截会误判干净树。
+      { file: `${NATIVE}/entry/DesktopExecutor.cs`, markers: ['deliveryMode'] },
+    ],
+  }
+}
 
 /**
  * 只读审计：上游树是否仍是 pin 的原始形状。
@@ -55,18 +66,27 @@ const FORBIDDEN_MARKERS = [
  * 不抛错，把结论交回调用方——CLI 需要决定退出码（干净 0 / 残留 1）。
  *
  * @param {string} root - 上游仓根目录。
- * @returns {{ report: string[], problems: string[] }} problems 为空才算干净。
+ * @returns {{ group: string | undefined, report: string[], problems: string[] }} problems 为空才算干净；
+ *   group 是认出的 CUA 分组目录，认不出时为 undefined，原因在 problems 里。
  */
 export function checkUpstream(root) {
   const problems = []
   const report = []
-  for (const file of FORBIDDEN_FILES) {
+  let group
+  try {
+    group = resolveCuaGroup(root)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    return { group: undefined, report: [`layout: ${message}`], problems: [message] }
+  }
+  const { forbiddenFiles, forbiddenMarkers } = auditTargets(group)
+  for (const file of forbiddenFiles) {
     if (existsSync(join(root, file))) {
       problems.push(`${file}: 文件存在（本地注入残留，本应随回滚删除）`)
       report.push(`${file}: injected`)
     }
   }
-  for (const item of FORBIDDEN_MARKERS) {
+  for (const item of forbiddenMarkers) {
     const path = join(root, item.file)
     if (!existsSync(path)) {
       problems.push(`${item.file}: 文件缺失（上游树不完整，可能是错的 checkout）`)
@@ -82,7 +102,7 @@ export function checkUpstream(root) {
     problems.push(`${item.file}: 含本地注入标识 ${hits.join(', ')}`)
     report.push(`${item.file}: injected (${hits.join(', ')})`)
   }
-  return { report, problems }
+  return { group, report, problems }
 }
 
 if (import.meta.main) {
