@@ -69,7 +69,7 @@
 | 改动 | 原因 | 脚本 |
 |---|---|---|
 | 补齐 deploy 漏掉的依赖 | `pnpm deploy` 会漏掉 workspace 包之间的 peer 和 registry 依赖，还会把包装成符号链接（打 zip 时会丢）；补齐后**声明进清单**，否则插件行会被判为未安装 | `patch-peers.mjs` · `patch-dep.mjs` |
-| Windows CUA helper 是构建产物 | 安装态只 `access()` 已有 `native/bin/win-<arch>/dsh-cua-windows.exe` 且**从不编译**。`windows-latest` job 从上游 checkout 里读出上游自己的 `cua-helper-package-windows.yml` 的 run 步骤原样执行（locked restore + Protocol.Tests → publish → `cua-helper.json`（schema 1，逐文件 SHA256 + buildKey）→ zip），步骤改名即构建失败。npm 与便携版按上游 `release-publish.yml` 的方式暂存（放进原本不存在的 `native/bin/win-x64`），并在 tarball 与安装态里按 `cua-helper.json` 逐文件复核；桌面端用上游打包时自编的 helper，补写同格式的 `cua-helper.json`。每次构建前跑只读审计（`patch-cua-ui-locate-bridge.mjs --check`），证明 CUA 源码没有本地注入 | `cua-helper.mjs` · `patch-cua-ui-locate-bridge.mjs` |
+| Windows CUA helper 是构建产物 | 安装态只 `access()` 已有 `native/bin/win-<arch>/dsh-cua-windows.exe` 且**从不编译**。`windows-latest` job 从上游 checkout 里读出上游自己的 `cua-helper-package-windows.yml` 的 run 步骤，按不签名的走法原样执行（locked restore + Protocol.Tests → publish → `cua-helper.json`（schema 1，逐文件 SHA256 + buildKey）→ zip）：签名专用步骤（`if: inputs.sign`）跳过，step output 与 `GITHUB_ENV` 照 GitHub 的语义在步骤间传递；步骤改名、或出现求不了值的 `if` / `env` 表达式，即构建失败。CUA 包在 `packages/computer-use/`（上游 51a46e154 起）或旧的 `packages/experimental/` 下找；两处都没有或都有，构建失败。npm 与便携版按上游 `release-publish.yml` 的方式暂存（放进原本不存在的 `native/bin/win-x64`），并在 tarball 与安装态里按 `cua-helper.json` 逐文件复核；桌面端用上游打包时自编的 helper，补写同格式的 `cua-helper.json`。每次构建前跑只读审计（`patch-cua-ui-locate-bridge.mjs --check`），证明 CUA 源码没有本地注入 | `cua-helper.mjs` · `patch-cua-ui-locate-bridge.mjs` |
 | 禁止桌面打包内部重建 | 上游打包会再跑一次 `build:official`，把产物补丁冲掉；关掉内部重建，并重算客户端构建记录 | `patch-desktop-runtime-patch.mjs`（源码） |
 | 现场修复工具 | 已经装好的旧版桌面端，不重装就修掉 `0xC0000142` | `tools/repair-windows-acl-runner-console.mjs` |
 

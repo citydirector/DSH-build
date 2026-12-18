@@ -99,8 +99,8 @@ jobs:
   # npm 与 portable 从这里取同一个 payload；desktop 用上游打包步骤自己编的那份（package-target.ts）。
   # 上游 cua-windows 在安装态只 access() 已有文件、从不编译，而用户机器没有 .NET SDK —— 所以 helper 必须由
   # CI 产好、随包发行。构建不再是本仓自己的一套：cua-helper.mjs build 从上游 checkout 里读出那份 workflow
-  # 的 run 步骤原样执行（locked restore + Protocol.Tests → publish → cua-helper.json → zip），产物与上游
-  # release 用的 helper 同形。上传**目录**：下游 stage 直接读目录树，ubuntu 的 npm job 不必解压。
+  # 的 run 步骤，按不签名的走法原样执行（签名专用步骤跳过；locked restore + Protocol.Tests → publish →
+  # cua-helper.json → zip），产物与上游 release 用的 helper 同形。上传**目录**：下游 stage 直接读目录树，ubuntu 的 npm job 不必解压。
   cua-helper:
     needs: check
     if: needs.check.outputs.skip != 'true'
@@ -272,7 +272,7 @@ jobs:
         env:
           UI_LOCATE_UPSTREAM: ${{ github.workspace }}
         run: node --test "_build_repo/tests/*.test.mjs"
-      # deploy 会把 packages/experimental/cua-windows 整个复制进 portable/app，但 native/bin 是
+      # deploy 会把上游的 cua-windows 包（packages/computer-use/ 或旧布局 packages/experimental/）整个复制进 portable/app，但 native/bin 是
       # 构建产物、不在仓库里 —— 所以必须在 install/deploy 之前就把它摆好，否则 deploy 出来的
       # 包缺 helper，而安装态 provider 不会替你编译（它只 access() 已有文件）。
       - uses: actions/download-artifact@v8

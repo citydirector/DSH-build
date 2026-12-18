@@ -46,9 +46,9 @@ Invoke-Native 'patch-peers' { node _build_repo\portable\patch-peers.mjs . portab
 # 3b. cua-windows 的 helper：deploy 按包的 files 会带上 native/bin，但 hoisted 布局、patch-peers
 #     以及将来上游改动 files 都可能让它只剩一部分（.NET 发布目录缺一个 dll 就起不来）。这里显式
 #     把整棵 helper 装进安装态包：来源必须通过摘要校验，目标按安装态路径解析并复查（幂等）。
-$helperSource = Join-Path (Get-Location) 'packages\experimental\cua-windows\native\bin\win-x64'
+#     来源用 --root 交给 cua-helper.mjs 按上游布局解析（packages/computer-use 或旧的 packages/experimental）。
 $helperPackage = 'portable\app\node_modules\@deepseek-ai\dsh-cua-windows'
-$installArgs = @('_build_repo\portable\cua-helper.mjs', 'install', '--from', $helperSource, '--package', $helperPackage)
+$installArgs = @('_build_repo\portable\cua-helper.mjs', 'install', '--root', '.', '--package', $helperPackage)
 if ($helperCommit) { $installArgs += @('--commit', $helperCommit) }
 Invoke-Native 'cua-helper install' { node @installArgs }
 
