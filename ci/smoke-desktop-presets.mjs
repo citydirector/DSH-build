@@ -23,7 +23,11 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { neverStartedRows } from './smoke-presets.mjs'
 
-/** 桌面版 createPluginProfile 的初始 bundles：web 模板（dsh-base、dsh-web-app、dsh-cua-bundle）+ desktop-host。 */
+/**
+ * 桌面版 createPluginProfile 的初始 bundles：web 模板（dsh-base、dsh-web-app，旧布局本仓再加 dsh-cua-bundle）+ desktop-host。
+ * 新布局（上游 51a46e154 起）没有这个包：加载 profile 时上游 migrateCuaBundle 把它换成内置 Computer Use 的
+ * ui-cua（enabled: true）。这里照旧写上，两种布局都能起，新布局下顺带冒烟了这条升级迁移。
+ */
 export const DESKTOP_BUNDLES = [
   '@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@deepseek-ai/dsh-cua-bundle', '@deepseek-ai/dsh-desktop-host',
 ]

@@ -39,15 +39,13 @@ $missing = @($browser | Where-Object { -not (Test-Path ("portable\app\node_modul
 if ($missing.Count -gt 0) { throw ("browser-use 没补进来：" + ($missing -join ', ')) }
 Assert-Declared 'browser-use' $browser
 
-# --- 新 Computer Use 链（默认启用）：bundle + provider + **完整** helper 目录。
+# --- Computer Use 链（默认启用）：本布局的全部包 + **完整** helper 目录。包名取自 portable/lib/cua-layout.mjs
+# （旧布局：bundle + cua + cua-windows + 注册表；新布局 bundle 已退役：内置运行时组的各包）。
 # 只看文件名不够：helper 目录（上游 cua-helper.json 登记的整棵 publish 输出）缺件时，用户机器上
 # prepareNativeExecutable 的 access() 仍会通过（exe 在），进程却可能起不来。整树摘要在 assemble-runtime 的
 # cua-helper verify-install 里核对，这里再独立确认清单与 exe 在、提交一致。
-$cua = @(
-  '@deepseek-ai\dsh-cua-bundle',
-  '@deepseek-ai\dsh-cua',
-  '@deepseek-ai\dsh-cua-windows'
-)
+$cua = @(node _build_repo\portable\lib\cua-layout.mjs runtime .)
+if ($LASTEXITCODE -ne 0 -or $cua.Count -eq 0) { throw "cua-layout 失败（退出码 $LASTEXITCODE）：认不出上游的 Computer Use 布局" }
 $missing = @($cua | Where-Object { -not (Test-Path ("portable\app\node_modules\" + $_ + "\package.json")) })
 if ($missing.Count -gt 0) { throw ("新 Computer Use 链没补进来：" + ($missing -join ', ')) }
 $helperDir = 'portable\app\node_modules\@deepseek-ai\dsh-cua-windows\native\bin\win-x64'
@@ -61,9 +59,9 @@ if ($env:UPSTREAM_SHA -and $helper.commit -ne $env:UPSTREAM_SHA) {
 }
 $helperFiles = @($helper.files.PSObject.Properties).Count
 Write-Host ("helper 已随包（$helperFiles 个文件，architecture $($helper.architecture)，buildKey $($helper.buildKey)）")
-Assert-Declared 'cua-chain' @('@deepseek-ai/dsh-cua-bundle', '@deepseek-ai/dsh-cua', '@deepseek-ai/dsh-cua-windows', '@deepseek-ai/dsh-computer-use')
+Assert-Declared 'cua-chain' $cua
 
-# --- CUA 动画器：插件包在 → exe + 构建记录必须在且一致（sha256 / PE x64）；dsh-cua-bundle 依赖插件而插件缺席也算失败。
+# --- CUA 动画器：插件包在 → exe + 构建记录必须在且一致（sha256 / PE x64）；挂载链（dsh-cua-bundle 或 dsh-web-app）依赖插件而插件缺席也算失败。
 # 插件找不到 exe 时静默不注册，所以这里是唯一会喊出来的地方。
 $animatorVerify = @('_build_repo\portable\cua-animator.mjs', 'verify', '--app', 'portable\app')
 node @animatorVerify

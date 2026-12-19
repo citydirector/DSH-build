@@ -19,11 +19,17 @@
 // packages/util/official-bundles/tests/official-bundles.spec.ts。不改它，构建树会处于
 // 「源码说默认启用、测试说默认不启用」的自相矛盾状态——那种失败会被当成噪声忽略。
 //
+// 新布局（上游 51a46e154 起，packages/computer-use）：bundle 已退役，Computer Use 内置在 dsh-web-app 的
+// cua.patch.yml 里，ui-cua 的 enabled 默认 true —— 上游默认就是完整开启，这里不改源码，只用
+// assertBuiltinCuaDefaults 核对这一点仍成立；不成立就抛错，而不是悄悄发出一个默认关闭或缺行的包。
+// 布局由 lib/cua-layout.mjs 判定，两种都认（main 的 pin 仍是旧布局）。
+//
 // 关闭开关：构建时 export DSH_SKIP_CUA_DEFAULTS=1（只用于对照旧发行行为；CI 不设）。
 import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { applyEditsToFiles, applyEditsToText, editsApplied } from './lib/apply-edits.mjs'
+import { assertBuiltinCuaDefaults, cuaChain } from './lib/cua-layout.mjs'
 
 const BUNDLES = 'packages/util/official-bundles/src/bundles.ts'
 const SPEC = 'packages/util/official-bundles/tests/official-bundles.spec.ts'
@@ -58,12 +64,14 @@ export const DEFAULT_EDITS = [
  * @returns {{applied: string[]}}
  */
 export function patchCuaDefaults(root, options = {}) {
+  if (cuaChain(root).bundle === null) return { applied: [], builtin: assertBuiltinCuaDefaults(root) }
   const edits = options.edits ?? DEFAULT_EDITS
   return applyEditsToFiles(root, edits, 'patch-cua-defaults')
 }
 
-/** 是否已全部应用。 */
+/** 是否已全部应用（新布局：上游内置默认完整开启即为已应用，不成立时抛错）。 */
 export function cuaDefaultsApplied(root, edits = DEFAULT_EDITS) {
+  if (cuaChain(root).bundle === null) return assertBuiltinCuaDefaults(root).length > 0
   return editsApplied(root, edits)
 }
 
@@ -73,6 +81,11 @@ function main(argv) {
   if (root === undefined) throw new Error('用法: node patch-cua-defaults.mjs [--check] <upstream-root>')
   if (process.env.DSH_SKIP_CUA_DEFAULTS === '1' && !check) {
     console.log('patch-cua-defaults: DSH_SKIP_CUA_DEFAULTS=1，跳过默认启用补丁')
+    return 0
+  }
+  if (cuaChain(root).bundle === null) {
+    const packages = assertBuiltinCuaDefaults(root)
+    console.log(`patch-cua-defaults: 内置 Computer Use 由上游默认完整开启，无需改源码（已核对 ${packages.length} 个包：${packages.join(', ')}）`)
     return 0
   }
   if (check) {

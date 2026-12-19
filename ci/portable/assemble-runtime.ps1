@@ -76,15 +76,18 @@ foreach ($t in $buildTools) {
 #    HMR 插件运行时 import 它导致闪退）。patch-dep.mjs 从 root node_modules 递归补齐缺失依赖链，
 #    并把种子**声明进目标清单**：dsh 判断"哪些包能被 profile 的插件行解析"看的是安装清单的
 #    dependencies ∪ peerDependencies，只拷文件不声明 = 行被判未安装、整套插件静默消失。
-#    computer-use（新链 bundle + cua + cua-windows；旧 provider 保留声明只为自定义 profile）
+#    computer-use（链上的包按上游布局取自 portable/lib/cua-layout.mjs：旧布局含 dsh-cua-bundle，新布局
+#    bundle 已退役、改为内置运行时组的各包；旧 provider 保留声明只为自定义 profile）
 #    与 browser-use（注册表 / 运行时 / chrome-devtools-mcp 提供方）
 #    的 workspace 包由 patch-peers 拷进来，列在这里是为了让清单里出现它们；chrome-devtools-mcp 是
 #    提供方自己的 registry 依赖，得靠 patch-dep 从 root node_modules 带过来。
 #    注意：step 5 删掉了 @babel，这里再把 @babel/code-frame 补回来（顺序与原 workflow 一致）。
+$cuaRuntime = @(node _build_repo\portable\lib\cua-layout.mjs runtime .)
+if ($LASTEXITCODE -ne 0 -or $cuaRuntime.Count -eq 0) { throw "cua-layout 失败（退出码 $LASTEXITCODE）：认不出上游的 Computer Use 布局" }
+Write-Host ("[cua] 本次随包的 Computer Use 链：" + ($cuaRuntime -join ', '))
 Invoke-Native 'patch-dep' {
   node _build_repo\portable\patch-dep.mjs node_modules portable\app\node_modules `
-    @babel/code-frame @deepseek-ai/schemastery @trycua/cua-driver @deepseek-ai/dsh-computer-use `
-    @deepseek-ai/dsh-cua-bundle @deepseek-ai/dsh-cua @deepseek-ai/dsh-cua-windows `
+    @babel/code-frame @deepseek-ai/schemastery @trycua/cua-driver @cuaRuntime `
     @deepseek-ai/dsh-experimental-computer-use-cua-driver-native chrome-devtools-mcp `
     @deepseek-ai/dsh-browser-use @deepseek-ai/dsh-experimental-browser-use-runtime `
     @deepseek-ai/dsh-experimental-browser-use-chrome-devtools-mcp
