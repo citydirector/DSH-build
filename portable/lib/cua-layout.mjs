@@ -11,6 +11,9 @@
 // 同一次搬迁里上游还退役了 `@deepseek-ai/dsh-cua-bundle`：Computer Use 改为内置，运行时各行写在
 // `@deepseek-ai/dsh-web-app` 的 cua.patch.yml 里，由 ui-cua 的 `enabled`（默认 true）开关。两种布局的
 // 「这条链由哪些包组成、由谁注册」不同，见 CUA_CHAINS；各构建脚本都从这里取，不各自写死包名。
+//
+// 到期：main 的 upstream.pin 越过 51a46e154 后，旧布局（packages/experimental）及 patch-cua-defaults 的
+// bundle 编辑可以删除。
 import { readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
