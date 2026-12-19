@@ -4,7 +4,7 @@
 //   1. 入口与标记文件：DeepSeek Harness.exe / portable.flag / VERSION / update.json
 //   2. 无更新来源：resources 下不得有 app-update.yml；asar 内 package.json 不得含 dshMandatoryUpdatePolicy
 //   3. 迁移器：resources/dsh-build/migrate-sessions-v4.mjs 存在
-//   4. 补丁在产物里：运行时段 tarball 内 dsh-workflow-ptc/lib/index.js 可解析、白名单含 instruction-hint
+//   4. 补丁在产物里：运行时段 tarball 内 dsh-workflow-ptc/lib/index.js 可解析（上游还有这个包时）、白名单含 instruction-hint
 //   5. 插件面：computer-use / browser-use 的包在运行时段 dsh/node_modules 里，原生二进制已 unpack
 //   6. 数据面：产物不含 data/
 //   7. 预设行：内置预设引用的每个插件行在运行时段可解析（check-preset-rows.mjs）
@@ -123,7 +123,13 @@ function main() {
     ['dsh-util-values', 'dsh/node_modules/@deepseek-ai/dsh-util-values/lib/index.js'],
     ['dsh-workflow-ptc', 'dsh/node_modules/@deepseek-ai/dsh-workflow-ptc/lib/index.js'],
     ['dsh-session-format-v2-to-v3', 'dsh/node_modules/@deepseek-ai/dsh-session-format-v2-to-v3/lib/index.js'],
-  ]
+  ].filter(([name]) => {
+    // 上游 cfe24186a1（Remove the workflow and Ralph tools，#10511）删掉了 workflow-ptc。是否要查按**上游源码**
+    // 判定，不按产物里在不在：源码里有它而产物里没有，仍然算失败。
+    if (name !== 'dsh-workflow-ptc' || existsSync(join(resolve(values.root), 'packages', 'workflow', 'workflow-ptc', 'package.json'))) return true
+    notes.push('skip runtime: guest source guard — 上游已删除 dsh-workflow-ptc（cfe24186a1），补丁 1 的 guest 形态不再适用')
+    return false
+  })
   const unpackedRoot = join(resources, 'app.asar.unpacked')
   for (const [name, entry] of runtimeEntries) {
     let source
