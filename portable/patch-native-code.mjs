@@ -19,7 +19,9 @@ import { join } from 'node:path';
 const BS = String.fromCharCode(92);
 /** 注入片段（普通代码上下文）。 */
 const PATCH_PLAIN = '.replace(/' + BS + 's+/g, " ")';
-/** 注入片段（字符串字面量内部，多转义一层）。 */
+/** 注入片段（字符串字面量内部，多转义一层）。
+ *  只服务于 dsh-workflow-ptc 的 guest 源码；上游 cfe24186a1（#10511）已删除该包。
+ *  到期：main 的 upstream.pin 越过 cfe24186a1 后，连同匹配它的模式与 verify-desktop 的 workflow-ptc 检查一起删除。 */
 const PATCH_ESCAPED = '.replace(/' + BS + BS + 's+/g, ' + BS + '" ' + BS + '")';
 
 const NATIVE_PATTERNS = [

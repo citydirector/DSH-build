@@ -126,6 +126,7 @@ function main() {
   ].filter(([name]) => {
     // 上游 cfe24186a1（Remove the workflow and Ralph tools，#10511）删掉了 workflow-ptc。是否要查按**上游源码**
     // 判定，不按产物里在不在：源码里有它而产物里没有，仍然算失败。
+    // 到期：main 的 upstream.pin 越过 cfe24186a1 后，删掉这一项与 patch-native-code 的 PATCH_ESCAPED。
     if (name !== 'dsh-workflow-ptc' || existsSync(join(resolve(values.root), 'packages', 'workflow', 'workflow-ptc', 'package.json'))) return true
     notes.push('skip runtime: guest source guard — 上游已删除 dsh-workflow-ptc（cfe24186a1），补丁 1 的 guest 形态不再适用')
     return false
