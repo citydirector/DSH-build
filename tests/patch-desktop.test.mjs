@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 import { patchDesktopUpdate, isPatched as updatePatched, EDITS } from '../portable/patch-desktop-update.mjs'
 import { patchDesktopPortable, DESKTOP_FILES } from '../portable/patch-desktop-portable.mjs'
 import { patchDesktopToolchain, EDITS as TOOLCHAIN_EDITS } from '../portable/patch-desktop-toolchain.mjs'
-import { HELPER_UNPACK_FALLBACK, patchDesktopComputerUse, patchAsarUnpack, patchUbjsFile, patchUbjsLibPath, RUNTIME_PACKAGES } from '../portable/patch-desktop-computer-use.mjs'
+import { HELPER_UNPACK_FALLBACK, patchDesktopComputerUse, patchAsarUnpack, patchUbjsFile, patchUbjsLibPath, runtimePackages } from '../portable/patch-desktop-computer-use.mjs'
 import { patchDesktopBrowserUse, RUNTIME_PACKAGES as BROWSER_USE_PACKAGES } from '../portable/patch-desktop-browser-use.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -214,8 +214,9 @@ test('computer-use 补丁：声明注册表 + 提供方 + 平台原生包、幂�
   const ubjsNative = `@ubjs/node-${host}`
 
   /** 造一棵含「提供方 → SDK → ubjs」解析链的假树。 */
-  const makeTree = () => {
+  const makeTree = (group) => {
     const root = mkdtempSync(join(tmpdir(), 'dsh-desktop-cua-'))
+    mkdirSync(join(root, group, 'cua-windows'), { recursive: true })
     const write = (rel, value) => {
       const path = join(root, rel)
       mkdirSync(dirname(path), { recursive: true })
@@ -260,32 +261,37 @@ test('computer-use 补丁：声明注册表 + 提供方 + 平台原生包、幂�
     return root
   }
 
-  const root = makeTree()
-  const manifestPath = join(root, 'apps/desktop-host/package.json')
-  try {
-    const first = patchDesktopComputerUse(root)
-    assert.deepEqual([...first.added['apps/desktop-host/package.json']].sort(), [...RUNTIME_PACKAGES, sdkNative, ubjsNative].sort())
-    assert.deepEqual([...first.added['packages/dsh/package.json']].sort(), [...RUNTIME_PACKAGES, sdkNative, ubjsNative].sort(),
-      '@deepseek-ai/dsh 本体那份才是可解析名单的来源，必须声明')
-    const written = JSON.parse(readFileSync(manifestPath, 'utf8'))
-    for (const name of RUNTIME_PACKAGES) assert.equal(written.dependencies[name], 'workspace:*')
-    assert.equal(written.dependencies[sdkNative], '0.28.0', '平台原生包按已安装清单的精确版本声明')
-    assert.equal(written.dependencies[ubjsNative], '0.31.0-3')
-    assert.equal(written.dependencies['@deepseek-ai/dsh-app-boot'], 'workspace:*', '不能动原有依赖')
-    assert.ok(!(`@trycua/cua-driver-${foreign}` in written.dependencies), '不声明别的平台')
-    assert.ok(!(`@ubjs/node-${foreign}` in written.dependencies), 'ubjs 也不声明别的平台')
-    assert.ok(Object.values(patchDesktopComputerUse(root).added).every((list) => list.length === 0), '第二次必须无改动（幂等）')
-    const builder = readFileSync(join(root, 'apps/desktop/scripts/electron-builder-config.mjs'), 'utf8')
-    assert.ok(builder.includes("'**/@trycua/**'") && builder.includes("'**/@ubjs/**'"), '整树解包模式要补进 asarUnpack')
-    assert.equal((builder.match(/@trycua\/\*\*/gu) ?? []).length, 1, '只能补一次')
-    // 上游改了结构时必须报错，而不是静默加不上、最后打出一个没有原生二进制的包
-    writeFileSync(manifestPath, JSON.stringify({ name: '@deepseek-ai/dsh-desktop' }, null, 2) + '\n')
-    assert.throws(() => patchDesktopComputerUse(root), /dependencies/)
-  } finally { rmSync(root, { recursive: true, force: true }) }
+  for (const [group, bundled] of [['packages/computer-use', false], ['packages/experimental', true]]) {
+    const root = makeTree(group)
+    const manifestPath = join(root, 'apps/desktop-host/package.json')
+    const RUNTIME_PACKAGES = runtimePackages(root)
+    try {
+      assert.equal(RUNTIME_PACKAGES.includes('@deepseek-ai/dsh-cua-bundle'), bundled, `${group}：bundle 只在旧布局里声明`)
+      assert.ok(RUNTIME_PACKAGES.includes('@deepseek-ai/dsh-cua-windows'), `${group}：Windows 提供方必须声明`)
+      const first = patchDesktopComputerUse(root)
+      assert.deepEqual([...first.added['apps/desktop-host/package.json']].sort(), [...RUNTIME_PACKAGES, sdkNative, ubjsNative].sort())
+      assert.deepEqual([...first.added['packages/dsh/package.json']].sort(), [...RUNTIME_PACKAGES, sdkNative, ubjsNative].sort(),
+        '@deepseek-ai/dsh 本体那份才是可解析名单的来源，必须声明')
+      const written = JSON.parse(readFileSync(manifestPath, 'utf8'))
+      for (const name of RUNTIME_PACKAGES) assert.equal(written.dependencies[name], 'workspace:*')
+      assert.equal(written.dependencies[sdkNative], '0.28.0', '平台原生包按已安装清单的精确版本声明')
+      assert.equal(written.dependencies[ubjsNative], '0.31.0-3')
+      assert.equal(written.dependencies['@deepseek-ai/dsh-app-boot'], 'workspace:*', '不能动原有依赖')
+      assert.ok(!(`@trycua/cua-driver-${foreign}` in written.dependencies), '不声明别的平台')
+      assert.ok(!(`@ubjs/node-${foreign}` in written.dependencies), 'ubjs 也不声明别的平台')
+      assert.ok(Object.values(patchDesktopComputerUse(root).added).every((list) => list.length === 0), '第二次必须无改动（幂等）')
+      const builder = readFileSync(join(root, 'apps/desktop/scripts/electron-builder-config.mjs'), 'utf8')
+      assert.ok(builder.includes("'**/@trycua/**'") && builder.includes("'**/@ubjs/**'"), '整树解包模式要补进 asarUnpack')
+      assert.equal((builder.match(/@trycua\/\*\*/gu) ?? []).length, 1, '只能补一次')
+      // 上游改了结构时必须报错，而不是静默加不上、最后打出一个没有原生二进制的包
+      writeFileSync(manifestPath, JSON.stringify({ name: '@deepseek-ai/dsh-desktop' }, null, 2) + '\n')
+      assert.throws(() => patchDesktopComputerUse(root), /dependencies/)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  }
 
   // 构建树里没装 SDK 也必须报错。用**新树**：require 会缓存上一次成功加载的 JSON，
   // 在同一个树里删掉文件再测会被缓存骗过去（构建里只跑一次，故不影响生产）。
-  const missing = makeTree()
+  const missing = makeTree('packages/computer-use')
   try {
     rmSync(join(missing, 'packages/experimental/computer-use-cua-driver-native/node_modules'), { recursive: true, force: true })
     assert.throws(() => patchDesktopComputerUse(missing), /@trycua\/cua-driver/)
@@ -308,6 +314,7 @@ test('computer-use 补丁：pnpm isolated 布局（包与依赖并排 + 链接�
     writeFileSync(path, JSON.stringify(value, null, 2) + '\n')
   }
   try {
+    mkdirSync(join(root, 'packages/computer-use/cua-windows'), { recursive: true })
     mkdirSync(join(root, 'apps/desktop/scripts'), { recursive: true })
     writeFileSync(join(root, 'apps/desktop/scripts/electron-builder-config.mjs'),
       "  const unpack = ['**/*.{node,dylib,dll,so,exe}', '**/*.so.*', '**/spawn-helper', '**/@vscode/ripgrep-*/bin/rg',\n"
@@ -431,6 +438,7 @@ test('computer-use 补丁：CLI 端到端跑得通（曾经函数改了、CLI �
     writeFileSync(path, JSON.stringify(value, null, 2) + '\n')
   }
   try {
+    mkdirSync(join(root, 'packages/computer-use/cua-windows'), { recursive: true })
     write('packages/dsh/package.json', { name: '@deepseek-ai/dsh', dependencies: { '@deepseek-ai/dsh-mcp-client': '0.0.0' } })
     write('apps/desktop/package.json', { name: '@deepseek-ai/dsh-desktop', dependencies: {} })
     mkdirSync(join(root, 'node_modules/.pnpm/@ubjs+node@0.31.0-3/node_modules/@ubjs/node/typescript/dist'), { recursive: true })

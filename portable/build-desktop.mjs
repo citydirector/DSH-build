@@ -317,7 +317,7 @@ function main() {
 
   if (!has('--no-verify')) {
     log('verify', 'running static acceptance checks')
-    run('verify', process.execPath, [join(HERE, 'verify-desktop.mjs'), '--dir', STAGE])
+    run('verify', process.execPath, [join(HERE, 'verify-desktop.mjs'), '--dir', STAGE, '--root', SOURCE])
   }
 }
 

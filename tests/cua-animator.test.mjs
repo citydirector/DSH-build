@@ -34,15 +34,15 @@ function writeBuilt(packageRoot, { bytes = fakePe(), record } = {}) {
 }
 
 /** 临时 app 目录：可选装上动画插件包、可选让 bundle 依赖它。 */
-function makeApp({ animations = true, bundleDepends = true } = {}) {
+function makeApp({ animations = true, bundleDepends = true, carrier = BUNDLE_NAME } = {}) {
   const app = mkdtempSync(join(tmpdir(), 'dsh-cua-animator-'))
   if (animations) {
     mkdirSync(animationsPackage(app), { recursive: true })
     writeFileSync(join(animationsPackage(app), 'package.json'), JSON.stringify({ name: ANIMATIONS_NAME }))
   }
-  const bundle = join(app, 'node_modules', ...BUNDLE_NAME.split('/'))
+  const bundle = join(app, 'node_modules', ...carrier.split('/'))
   mkdirSync(bundle, { recursive: true })
-  writeFileSync(join(bundle, 'package.json'), JSON.stringify({ name: BUNDLE_NAME, dependencies: bundleDepends ? { [ANIMATIONS_NAME]: '0.3.0' } : {} }))
+  writeFileSync(join(bundle, 'package.json'), JSON.stringify({ name: carrier, dependencies: bundleDepends ? { [ANIMATIONS_NAME]: '0.3.0' } : {} }))
   return app
 }
 
@@ -93,6 +93,17 @@ test('verifyApp：插件在就必须有动画器；bundle 依赖插件而插件�
     writeBuilt(animationsPackage(present))
     assert.equal(verifyApp(present).result.ok, true)
   } finally { for (const app of [none, orphan, present]) rmSync(app, { recursive: true, force: true }) }
+})
+
+test('verifyApp：新布局由 dsh-web-app 挂载动画插件，插件缺席同样失败并点名 web-app', () => {
+  const none = makeApp({ animations: false, bundleDepends: false, carrier: '@deepseek-ai/dsh-web-app' })
+  const orphan = makeApp({ animations: false, bundleDepends: true, carrier: '@deepseek-ai/dsh-web-app' })
+  try {
+    assert.deepEqual(verifyApp(none), { required: false })
+    const result = verifyApp(orphan)
+    assert.equal(result.result.ok, false)
+    assert.match(result.result.detail, /dsh-web-app 依赖/u)
+  } finally { for (const app of [none, orphan]) rmSync(app, { recursive: true, force: true }) }
 })
 
 /** 上游 checkout 的替身：只需要 build-cua-animator.ts 文件在（真正的模块由 load 注入）。 */

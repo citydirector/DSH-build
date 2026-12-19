@@ -11,6 +11,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { DEFAULT_EDITS, cuaDefaultsApplied, patchCuaDefaults } from '../portable/patch-cua-defaults.mjs'
+import { CUA_CHAINS, carrierPackages } from '../portable/lib/cua-layout.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const TEMP_ROOT = join(ROOT, '_skadi_temp')
@@ -39,6 +40,7 @@ const SPEC_SOURCE = `  expect(PROFILE_TEMPLATES).toEqual({
 function workspace() {
   mkdirSync(TEMP_ROOT, { recursive: true })
   const root = mkdtempSync(join(TEMP_ROOT, 'cua-defaults-'))
+  mkdirSync(join(root, 'packages/experimental/cua-windows'), { recursive: true })
   mkdirSync(join(root, dirname(BUNDLES)), { recursive: true })
   mkdirSync(join(root, dirname(SPEC)), { recursive: true })
   writeFileSync(join(root, BUNDLES), BUNDLES_SOURCE)
@@ -119,4 +121,108 @@ test('cuaDefaultsApplied：未打补丁时报 false（构建前哨不能自己�
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+// ---- 新布局（上游 51a46e154 起）：bundle 退役，Computer Use 内置，默认值由上游给出 ----
+
+/** 照上游 9e7a095 的 packages/bundle/web-app/cua.patch.yml。 */
+const CUA_PATCH = [
+  '- insert:',
+  '    - id: ui-cua',
+  "      name: '@deepseek-ai/dsh-cua'",
+  "      disabled: !!js \"process.platform !== 'darwin' && process.platform !== 'win32'\"",
+  '    - id: cua-runtime',
+  "      name: '@deepseek-ai/dsh-cua/runtime-group'",
+  '      group: true',
+  '      config:',
+  '        - id: cua-provider-registry',
+  "          name: '@deepseek-ai/dsh-computer-use'",
+  '          inject: [cuaEnabled]',
+  '        - id: cua-macos',
+  "          name: '@deepseek-ai/dsh-cua-macos'",
+  '          inject: [cuaEnabled]',
+  "          disabled: !!js process.platform !== 'darwin'",
+  '        - id: cua-windows',
+  "          name: '@deepseek-ai/dsh-cua-windows'",
+  '          inject: [cuaEnabled]',
+  "          disabled: !!js process.platform !== 'win32'",
+  '        - id: frame-forwarding',
+  "          name: '@deepseek-ai/dsh-frame-forwarding'",
+  '          inject: [cuaEnabled]',
+  '        - id: app-cast',
+  "          name: '@deepseek-ai/dsh-app-cast'",
+  '          inject: [cuaEnabled]',
+  '        - id: cua-animations',
+  "          name: '@deepseek-ai/dsh-cua-animations'",
+  '          inject: [cuaEnabled]',
+  '',
+].join('\n')
+const SETTINGS = 'packages/computer-use/cua/src/index.ts'
+const SETTINGS_SOURCE = 'export const Config = Schema.object({\n  enabled: Schema.boolean().default(true).volatile(),\n})\n'
+const WEB_APP = 'packages/bundle/web-app'
+
+function builtinWorkspace() {
+  mkdirSync(TEMP_ROOT, { recursive: true })
+  const root = mkdtempSync(join(TEMP_ROOT, 'cua-builtin-'))
+  mkdirSync(join(root, 'packages/computer-use/cua-windows'), { recursive: true })
+  for (const rel of [BUNDLES, SETTINGS, `${WEB_APP}/package.json`]) mkdirSync(join(root, dirname(rel)), { recursive: true })
+  writeFileSync(join(root, BUNDLES), BUNDLES_SOURCE)
+  writeFileSync(join(root, SETTINGS), SETTINGS_SOURCE)
+  writeFileSync(join(root, WEB_APP, 'cua.patch.yml'), CUA_PATCH)
+  writeFileSync(join(root, WEB_APP, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-web-app', dsh: { bundle: { patch: ['./cordis.patch.yml', './cua.patch.yml'] } } }))
+  return root
+}
+
+test('新布局：上游默认完整开启 → 不改任何源码，返回已核对的内置包', () => {
+  const root = builtinWorkspace()
+  try {
+    const result = patchCuaDefaults(root)
+    assert.deepEqual(result.applied, [])
+    assert.deepEqual(result.builtin, [...CUA_CHAINS['packages/computer-use'].runtime].sort())
+    assert.equal(readFileSync(join(root, BUNDLES), 'utf8'), BUNDLES_SOURCE, '不能再往模板里写已退役的 bundle')
+    assert.equal(cuaDefaultsApplied(root), true)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('新布局：ui-cua 改成默认关闭 → 抛错', () => {
+  const root = builtinWorkspace()
+  try {
+    writeFileSync(join(root, SETTINGS), SETTINGS_SOURCE.replace('default(true)', 'default(false)'))
+    assert.throws(() => patchCuaDefaults(root), /不再默认开启/u)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('新布局：cua.patch.yml 少挂一行（功能不完整）→ 抛错并列出差异', () => {
+  const root = builtinWorkspace()
+  try {
+    writeFileSync(join(root, WEB_APP, 'cua.patch.yml'), CUA_PATCH.replace("        - id: app-cast\n          name: '@deepseek-ai/dsh-app-cast'\n          inject: [cuaEnabled]\n", ''))
+    assert.throws(() => patchCuaDefaults(root), /挂载的包变了/u)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('新布局：web-app 不再挂 cua.patch.yml、或 web 模板不带 web-app → 抛错', () => {
+  const root = builtinWorkspace()
+  try {
+    writeFileSync(join(root, WEB_APP, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-web-app', dsh: { bundle: { patch: ['./cordis.patch.yml'] } } }))
+    assert.throws(() => patchCuaDefaults(root), /dsh\.bundle\.patch/u)
+    writeFileSync(join(root, WEB_APP, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-web-app', dsh: { bundle: { patch: ['./cua.patch.yml'] } } }))
+    writeFileSync(join(root, BUNDLES), BUNDLES_SOURCE.replace(", '@deepseek-ai/dsh-web-app'],", '],'))
+    assert.throws(() => patchCuaDefaults(root), /web 模板/u)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('carrierPackages：去掉子路径、跳过 macOS 专属行、保留 Windows 行', () => {
+  const names = carrierPackages(CUA_PATCH)
+  assert.ok(names.includes('@deepseek-ai/dsh-cua'))
+  assert.ok(names.includes('@deepseek-ai/dsh-cua-windows'))
+  assert.ok(!names.includes('@deepseek-ai/dsh-cua-macos'))
+  assert.equal(names.filter((name) => name === '@deepseek-ai/dsh-cua').length, 1)
 })

@@ -2,14 +2,15 @@
 //
 // 让 Computer Use 在桌面端可用。做三件事，幂等：
 //
-//   1. 声明依赖：把注册表（@deepseek-ai/dsh-computer-use）、新链 bundle 与 provider
-//      （@deepseek-ai/dsh-cua-bundle / dsh-cua / dsh-cua-windows）、以及旧的原生提供方
+//   1. 声明依赖：把 Computer Use 链的包（按上游布局取自 lib/cua-layout.mjs 的 CUA_CHAINS：旧布局是
+//      注册表 + dsh-cua-bundle + dsh-cua + dsh-cua-windows；新布局 bundle 已退役，是内置运行时组挂载的
+//      注册表、dsh-cua、dsh-cua-windows、frame-forwarding、app-cast、cua-animations）、以及旧的原生提供方
 //      （@deepseek-ai/dsh-experimental-computer-use-cua-driver-native）和 SDK / ubjs 的平台原生包
 //      写进三份清单 —— apps/desktop-host（产出运行时树 dsh/）、apps/desktop（asar 根）、
 //      @deepseek-ai/dsh 本体（加载器按它的 dependencies ∪ peerDependencies 决定哪些包能被
 //      profile 的插件行解析，缺一不可）。版本取自构建树里已安装的清单，上游升级自动跟随。
 //      旧提供方保留声明只为「用户自定义 profile 仍引用它时不会突然缺包」；默认运行链已改挂
-//      dsh-cua-bundle（见 patch-cua-defaults.mjs），不再指向旧 provider。
+//      新链（见 patch-cua-defaults.mjs），不再指向旧 provider。
 //   2. 解包：给 electron-builder 的 asarUnpack 补上 @trycua/** 与 @ubjs/**。
 //      helper 的 native/bin 由上游自己整树解出（dsh-cua-windows / dsh-cua-macos / dsh-cua-animations
 //      各一条，da0d984 之前已有 cua-windows 那条）；我们只在上游那条 cua-windows 模式消失时才补回
@@ -22,6 +23,7 @@ import { existsSync, readFileSync, readdirSync, realpathSync, writeFileSync } fr
 
 import { basename, dirname, join, relative } from 'node:path'
 import { applyEditsToText } from './lib/apply-edits.mjs'
+import { cuaChain } from './lib/cua-layout.mjs'
 
 /** 依赖要声明进的三份清单（见文件头第 1 条）。 */
 const MANIFESTS = [
@@ -46,15 +48,13 @@ export const HELPER_UNPACK_FALLBACK = "'**/node_modules/@deepseek-ai/dsh-cua-win
 /** 构建平台后缀（win32-x64 / darwin-arm64 …）。 */
 const PLATFORM_SUFFIX = `${process.platform}-${process.arch}`
 
-/** 必须出现在产物里的插件包：注册表在前（提供方 inject 它提供的服务）。
- *  新链三项是默认运行链；旧 provider 保留声明，避免自定义 profile 引用它时缺包。 */
-export const RUNTIME_PACKAGES = [
-  '@deepseek-ai/dsh-computer-use',
-  '@deepseek-ai/dsh-cua-bundle',
-  '@deepseek-ai/dsh-cua',
-  '@deepseek-ai/dsh-cua-windows',
-  '@deepseek-ai/dsh-experimental-computer-use-cua-driver-native',
-]
+/** 旧原生提供方：保留声明，避免自定义 profile 引用它时缺包。 */
+export const LEGACY_PROVIDER_PACKAGE = '@deepseek-ai/dsh-experimental-computer-use-cua-driver-native'
+
+/** 必须出现在产物里的插件包：本布局的 Computer Use 链（注册表在前）+ 旧原生提供方。 */
+export function runtimePackages(root) {
+  return [...cuaChain(root).runtime, LEGACY_PROVIDER_PACKAGE]
+}
 
 /** 在 workspace 里按包名找它的 package.json（返回相对 repo 根的斜杠路径）。 */
 function findWorkspacePackage(root, name) {
@@ -160,7 +160,7 @@ export function patchDesktopComputerUse(root) {
     throw new Error(`patch-desktop-computer-use: 找不到提供方目录 ${PROVIDER_DIR}，上游挪了位置？`)
   }
 
-  const wanted = Object.fromEntries(RUNTIME_PACKAGES.map((name) => [name, 'workspace:*']))
+  const wanted = Object.fromEntries(runtimePackages(root).map((name) => [name, 'workspace:*']))
   const declaredSeen = {}
   let sdk
   try {

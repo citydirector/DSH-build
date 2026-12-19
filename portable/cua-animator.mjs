@@ -28,6 +28,8 @@ import { pathToFileURL } from 'node:url'
 
 export const ANIMATIONS_NAME = '@deepseek-ai/dsh-cua-animations'
 export const BUNDLE_NAME = '@deepseek-ai/dsh-cua-bundle'
+/** 挂载动画插件的包：旧布局是 bundle 载体，新布局（bundle 退役后）是内置 Computer Use 所在的 dsh-web-app。 */
+export const CARRIER_NAMES = [BUNDLE_NAME, '@deepseek-ai/dsh-web-app']
 export const EXECUTABLE_BASENAME = 'dsh-cua-animator'
 export const DEFAULT_TARGET = 'win32-x64'
 /** 上游桌面打包的 runtime:cua-animator 步骤所用的构建函数（相对上游根）及其导出名。 */
@@ -88,12 +90,20 @@ export function checkAnimatorBinary(packageRoot, target = DEFAULT_TARGET) {
   return { ok: true, exe, sha256, size: bytes.length }
 }
 
-/** 运行时树里的 dsh-cua-bundle 是否把动画插件列为依赖（是 → 动画器必须在）。 */
+/** 运行时树里把动画插件列为依赖的挂载包（有 → 动画器必须在）；都没有返回 undefined。 */
+export function animationsCarrier(appRoot) {
+  for (const name of CARRIER_NAMES) {
+    const manifest = join(appRoot, 'node_modules', ...name.split('/'), 'package.json')
+    if (!existsSync(manifest)) continue
+    const json = JSON.parse(readFileSync(manifest, 'utf8'))
+    if ([json.dependencies, json.optionalDependencies, json.peerDependencies].some(map => map != null && ANIMATIONS_NAME in map)) return name
+  }
+  return undefined
+}
+
+/** 运行时树里是否有挂载包把动画插件列为依赖。 */
 export function bundleRequiresAnimations(appRoot) {
-  const manifest = join(appRoot, 'node_modules', ...BUNDLE_NAME.split('/'), 'package.json')
-  if (!existsSync(manifest)) return false
-  const json = JSON.parse(readFileSync(manifest, 'utf8'))
-  return [json.dependencies, json.optionalDependencies, json.peerDependencies].some(map => map != null && ANIMATIONS_NAME in map)
+  return animationsCarrier(appRoot) !== undefined
 }
 
 /**
@@ -103,8 +113,9 @@ export function bundleRequiresAnimations(appRoot) {
 export function verifyApp(appRoot, target = DEFAULT_TARGET) {
   const packageRoot = animationsPackage(appRoot)
   if (!existsSync(join(packageRoot, 'package.json'))) {
-    if (bundleRequiresAnimations(appRoot)) {
-      return { required: true, packageRoot, result: { ok: false, detail: `${BUNDLE_NAME} 依赖 ${ANIMATIONS_NAME}，但运行时树里没有这个包` } }
+    const carrier = animationsCarrier(appRoot)
+    if (carrier !== undefined) {
+      return { required: true, packageRoot, result: { ok: false, detail: `${carrier} 依赖 ${ANIMATIONS_NAME}，但运行时树里没有这个包` } }
     }
     return { required: false }
   }
@@ -120,7 +131,8 @@ export async function buildAnimator({ root, app, target = DEFAULT_TARGET, load =
   const appRoot = resolve(app)
   const packageRoot = animationsPackage(appRoot)
   if (!existsSync(join(packageRoot, 'package.json'))) {
-    if (bundleRequiresAnimations(appRoot)) throw new Error(`cua-animator: ${BUNDLE_NAME} 依赖 ${ANIMATIONS_NAME}，但 ${packageRoot} 不存在`)
+    const carrier = animationsCarrier(appRoot)
+    if (carrier !== undefined) throw new Error(`cua-animator: ${carrier} 依赖 ${ANIMATIONS_NAME}，但 ${packageRoot} 不存在`)
     return { built: false, reason: `${ANIMATIONS_NAME} 不在运行时树里，跳过` }
   }
   const builder = resolve(root, UPSTREAM_BUILDER)

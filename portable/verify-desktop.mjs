@@ -9,7 +9,8 @@
 //   6. 数据面：产物不含 data/
 //   7. 预设行：内置预设引用的每个插件行在运行时段可解析（check-preset-rows.mjs）
 //
-// 用法: node verify-desktop.mjs [--dir <staged package>]
+// 用法: node verify-desktop.mjs --root <upstream checkout> [--dir <staged package>]
+//       --root 用来认出上游的 Computer Use 布局（portable/lib/cua-layout.mjs），决定要断言哪条链。
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -18,6 +19,7 @@ import { parseArgs } from 'node:util'
 import { matchesPlatformName } from './patch-desktop-computer-use.mjs'
 import { verifyInstalled } from './cua-helper.mjs'
 import { checkAnimatorBinary } from './cua-animator.mjs'
+import { cuaChain } from './lib/cua-layout.mjs'
 // browser-use 那族要断言的包名同样从补丁脚本取（换提供方时只改补丁脚本的 PROVIDER 一处）
 import { RUNTIME_PACKAGES as BROWSER_USE_PACKAGES } from './patch-desktop-browser-use.mjs'
 // asar 格式与重打包工具共用同一份实现（头部 pickle / 数据区起点 / 块间无对齐填充）
@@ -27,7 +29,7 @@ import { asarAccessor, checkPresetRows } from './check-preset-rows.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
-/** 上游 cua-animations（630c5a4812 起，dsh-cua-bundle 依赖它）在运行时树里的包目录。 */
+/** 上游 cua-animations（630c5a4812 起；旧布局由 dsh-cua-bundle、新布局由 dsh-web-app 挂载）在运行时树里的包目录。 */
 export const ANIMATIONS_PACKAGE = 'dsh/node_modules/@deepseek-ai/dsh-cua-animations'
 
 /**
@@ -56,11 +58,14 @@ export function checkAnimator(unpackedRoot, asarPaths, target = 'win32-x64') {
 }
 
 function main() {
-  const { values } = parseArgs({ options: { dir: { type: 'string', default: join(HERE, 'build', 'dsh-desktop') } } })
+  const { values } = parseArgs({ options: { dir: { type: 'string', default: join(HERE, 'build', 'dsh-desktop') }, root: { type: 'string' } } })
   const stage = resolve(values.dir)
   const problems = []
   const notes = []
   const check = (ok, label, detail = '') => { if (ok) notes.push(`ok   ${label}`); else problems.push(`FAIL ${label}${detail === '' ? '' : ' — ' + detail}`) }
+  // Computer Use 链按上游布局断言；没给 --root 就无从判断，直接算失败（不猜）
+  if (values.root === undefined) throw new Error('verify-desktop: 需要 --root <upstream checkout> 才能认出 Computer Use 布局')
+  const chain = cuaChain(resolve(values.root))
 
   check(existsSync(join(stage, 'DeepSeek Harness.exe')), 'entry executable')
   check(existsSync(join(stage, 'portable.flag')), 'portable.flag')
@@ -199,10 +204,7 @@ function main() {
     // 不加载（提供方不激活、工具不注册，不报错也不崩）。这里按位置断言，把那个坑钉住。
     const runtimePaths = asarPaths.filter((path) => path.startsWith('dsh/node_modules/'))
     for (const suffix of [
-      '@deepseek-ai/dsh-computer-use/package.json',
-      '@deepseek-ai/dsh-cua-bundle/package.json',
-      '@deepseek-ai/dsh-cua/package.json',
-      '@deepseek-ai/dsh-cua-windows/package.json',
+      ...chain.runtime.map((name) => name + '/package.json'),
       '@deepseek-ai/dsh-experimental-computer-use-cua-driver-native/package.json',
       '@trycua/cua-driver/package.json',
     ]) {
@@ -259,10 +261,10 @@ function main() {
     check(ubjsText.includes('dsh-build asar fix'), 'computer-use: @ubjs resolveLibPath 带 asar→unpacked 映射',
       ubjsText === '' ? 'app.asar.unpacked 里没有 resolve-lib.js（@ubjs 没整树解出来？）' : '没打上补丁 → 原生库会以 os error 126 失败')
 
-    // 新链的 bundle 注册文件必须随包：dsh-cua-bundle 的 dsh.bundle 指向 cordis.patch.yml，
-    // 少了它 bundle 会被当成「空插件」静默不注册任何行。
-    for (const rel of ['dsh/node_modules/@deepseek-ai/dsh-cua-bundle/cordis.patch.yml']) {
-      check(asarPaths.includes(rel) || existsSync(join(unpackedRoot, rel)), 'computer-use: ' + rel + ' 随包（bundle 注册链）')
+    // 挂载各行的注册文件必须随包：旧布局是 dsh-cua-bundle 的 cordis.patch.yml，新布局是 dsh-web-app 的
+    // cua.patch.yml（dsh.bundle.patch 指向它）。少了它，Computer Use 的行会静默不注册。
+    for (const rel of [`dsh/node_modules/${chain.carrier.name}/${chain.carrier.patch}`]) {
+      check(asarPaths.includes(rel) || existsSync(join(unpackedRoot, rel)), 'computer-use: ' + rel + ' 随包（挂载链）')
     }
 
     // 新链的核心不是 .node，而是 .NET helper 的**整棵**发布目录：上游 nativeExecutablePath 只在
@@ -281,7 +283,7 @@ function main() {
       problems.push(`FAIL computer-use helper — ${error instanceof Error ? error.message : String(error)}`)
       check(false, 'computer-use: CUA helper 安装态完整')
     }
-    // 动画器：上游 0.3.0-alpha.1 起随 dsh-cua-bundle 一起进运行时树（见 checkAnimator 的说明）。
+    // 动画器：上游 0.3.0-alpha.1 起随 Computer Use 链一起进运行时树（见 checkAnimator 的说明）。
     for (const result of checkAnimator(unpackedRoot, asarPaths)) check(result.ok, result.label, result.detail)
   } catch (error) {
     problems.push(`FAIL computer-use surface — ${error instanceof Error ? error.message : String(error)}`)
