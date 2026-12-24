@@ -71,6 +71,23 @@ try {
     assert.equal(after, await lockName(file, spelling(link)), 'canonical path must yield one lock name')
   }
 
+  const noDir = join(real, 'not-created', 'session.lock')
+  let warning
+  const capture = item => { if (item.code === 'DSH_LOCK_PARENT_MISSING') warning = item }
+  process.on('warning', capture)
+  try {
+    const missingName = await lockName(file, noDir)
+    if (junction) assert.equal(missingName, await lockName(file, join(link, 'not-created', 'session.lock')))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(warning?.code, 'DSH_LOCK_PARENT_MISSING')
+  } finally { process.off('warning', capture) }
+  await assert.rejects(lockName(file, join(real, 'bad\0name', 'session.lock')), { code: 'ERR_INVALID_ARG_VALUE' })
+  const doubled = mkdtempSync(join(tmpdir(), 'dsh-lock-duplicate-'))
+  try {
+    plant(doubled, FIXTURE + FIXTURE)
+    assert.notEqual(run(doubled).status, 0)
+  } finally { rmSync(doubled, { recursive: true, force: true }) }
+
   const second = run(root)
   assert.equal(second.status, 0, second.stderr)
   assert.match(second.stdout, /patched=0 already=1/, second.stdout)

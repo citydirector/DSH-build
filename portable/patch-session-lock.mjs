@@ -13,9 +13,20 @@ const MARKER = 'dsh-session-lock-${'
 const UNPATCHED = /update\(\s*resolve\(path\)\.toLowerCase\(\)\s*\)\.digest\((['"])hex\1\)/
 const ANCHOR = 'async function acquireLockHandleWin32(path) {'
 const HELPER = [
-  '/** Reparse-point-resolved lock path; the lexical spelling when the directory is not there yet. */',
+  '/** Resolve the nearest existing ancestor, including junctions above new directories. */',
   'async function canonicalLockPath(path) {',
-  '\ttry { return join(await realpath(dirname(path)), basename(path)) } catch { return resolve(path) }',
+  "\tconst { dirname, basename, join, resolve } = process.getBuiltinModule('node:path')",
+  "\tconst { realpath } = process.getBuiltinModule('node:fs/promises')",
+  '\tconst parts = [basename(path)]',
+  '\tlet parent = dirname(resolve(path))',
+  '\tfor (;;) {',
+  '\t\ttry { return join(await realpath(parent), ...parts) } catch (error) {',
+  "\t\t\tif (error?.code !== 'ENOENT' || dirname(parent) === parent) throw error",
+  "\t\t\tif (parts.length === 1) process.emitWarning('Session lock resolved via nearest existing parent', { code: 'DSH_LOCK_PARENT_MISSING' })",
+  '\t\t\tparts.unshift(basename(parent))',
+  '\t\t\tparent = dirname(parent)',
+  '\t\t}',
+  '\t}',
   '}',
   '',
 ].join('\n')
@@ -37,14 +48,18 @@ function candidates(target, depth = 0) {
 
 function patchFile(file) {
   const source = readFileSync(file, 'utf8')
-  if (source.includes('canonicalLockPath')) return 'already'
   if (!source.includes(MARKER)) return 'absent'
-  const unpatched = UNPATCHED.exec(source)
-  if (unpatched === null) {
+  if (source.split(MARKER).length !== 2 || source.split(ANCHOR).length !== 2) {
     throw new Error('session lock surface changed upstream --- review ' + file)
   }
-  if (!source.includes(ANCHOR)) {
-    throw new Error('session lock helper anchor missing --- review ' + file)
+  if (source.includes('canonicalLockPath')) {
+    if (source.includes(HELPER + ANCHOR) && source.includes('update((await canonicalLockPath(path)).toLowerCase())')
+      && !UNPATCHED.test(source)) return 'already'
+    throw new Error('partial or outdated session lock patch --- rebuild ' + file)
+  }
+  const unpatched = UNPATCHED.exec(source)
+  if (unpatched === null || UNPATCHED.test(source.slice(unpatched.index + unpatched[0].length))) {
+    throw new Error('session lock surface changed upstream --- review ' + file)
   }
   const patched = source
     // 只替换 `resolve(path)` 这一段，保留上游自己的引号风格。
