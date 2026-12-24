@@ -55,7 +55,7 @@ function log(step, message) { console.log('[' + step + '] ' + message) }
  * 审计不过就不打包。
  */
 function auditCuaSource(root) {
-  const result = spawnSync(process.execPath, [join(HERE, 'patch-cua-ui-locate-bridge.mjs'), '--check', '--root', root], { encoding: 'utf8' })
+  const result = spawnSync(process.execPath, [join(HERE, 'audit-cua-source.mjs'), '--check', '--root', root], { encoding: 'utf8' })
   if (result.error !== undefined) throw result.error
   if (result.status !== 0) throw new Error('patch: CUA 源码审计失败（退出码 ' + String(result.status) + '）：' + String(result.stderr).trim())
   return String(result.stdout ?? '').trim().split(/\r?\n/u).pop()
@@ -179,9 +179,9 @@ function main() {
   // 不修改上游 CUA 源码（dispatch / 系统输入队列 / deliveryMode / Windows 后台投递全部撤回）。
   // helper 不再由本仓预先摆进来：上游 package-target.ts 的 windows:cua-helper 步骤会清空 native/bin/win-x64
   // 并在这棵树上自己编（853e0ed004 起）。这里只做只读审计；审计工具缺失说明 build 仓不完整，直接失败。
-  const bridge = join(HERE, 'patch-cua-ui-locate-bridge.mjs')
-  if (!existsSync(bridge)) {
-    throw new Error('patch: 缺少 portable/patch-cua-ui-locate-bridge.mjs —— CUA 源码审计工具未随仓，构建必须失败')
+  const audit = join(HERE, 'audit-cua-source.mjs')
+  if (!existsSync(audit)) {
+    throw new Error('patch: 缺少 portable/audit-cua-source.mjs —— CUA 源码审计工具未随仓，构建必须失败')
   }
   log('audit', auditCuaSource(SOURCE))
 
@@ -201,16 +201,15 @@ function main() {
 
   // P1 必须写在运行时段打包成 tarball 之前，且必须在构建之后。
   log('3/7', 'P1: patching built lib files (native-code guard + v2->v3 whitelist)')
-  run('P1', process.execPath, [join(HERE, 'patch-native-code.mjs'), SOURCE])
-  // P2 与 P1 同理，必须落在打包前的已构建 lib 上：MCP 工具的 JSON Schema 由
-  // createMcpToolDefinition 逐字透传，原生 cua driver 目录里的 verify_state 带一个布尔
-  // enum（exists: [true]），只认字符串枚举的路由（8787 反代 / Gemini function declaration）
-  // 会因此把整条请求打回一句通用 400。摘掉非字符串 enum 即闭合。
-  log('3a/7', 'P2: stripping non-string enums from MCP tool schemas')
+  run('P1', process.execPath, [join(HERE, 'patch-native-code.mjs'), SOURCE, '--require-both'])
+  // Only project the selected Gemini request. Persist the original declarations.
+  log('3a/7', 'P2: adapting tool enums at Gemini dispatch')
   run('P2', process.execPath, [join(HERE, 'patch-tool-schema.mjs'), SOURCE])
   // P4 改的是 session-persistence 的锁名派生，必须与 P1 一样落在打包前的已构建 lib 上。
   log('3c/7', 'P4: hashing the canonical path into the Windows session lock name')
   run('P4', process.execPath, [join(HERE, 'patch-session-lock.mjs'), SOURCE])
+  // P5 targets Host JS only, after compilation and before runtime packaging.
+  run('P5', process.execPath, [join(HERE, 'patch-ptc-history.mjs'), SOURCE])
   // P1 会改动个别客户端产物（如 packages/api/session-controller/lib/client.js），
   // 而客户端构建记录是 build:official 结束时算的；在其后重算，release:pack 的摘要校验才看得到真实产物。
   log('3b/7', 'refreshing the client build record after P1')
@@ -221,7 +220,7 @@ function main() {
     mkdirSync(OUT_ROOT, { recursive: true })
     run('migrator', process.execPath, [join(HERE, 'build-migrator.mjs'), SOURCE, join(OUT_ROOT, 'migrate-sessions-v4.mjs')])
     const packageEnv = {
-      // 我们只出解包目录：安装器工具链预检与 NSIS 安装器 UI 准备都不需要（本机也没有 VS）。
+      // 目录构建跳过安装器预检和 NSIS 准备，Windows 原生 helper 仍须单独构建。
       DSH_DESKTOP_SKIP_INSTALLER_TOOLCHAIN: '1',
       // P1 已打在当前 lib 上，禁止打包流程内部重建把它们覆盖掉。
       DSH_DESKTOP_SKIP_INTERNAL_BUILD: '1',

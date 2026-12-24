@@ -9,6 +9,11 @@ $bundledNode = (& portable\node\node.exe --version)
 & portable\node\node.exe _build_repo\ci\align-node.mjs --assert
 if ($LASTEXITCODE -ne 0) { throw "随包 node.exe $bundledNode 不满足上游 engines.node（align-node --assert 退出码 $LASTEXITCODE）" }
 
+& portable\node\node.exe _build_repo\portable\patch-ptc-history.mjs portable\app\node_modules\@deepseek-ai --check
+if ($LASTEXITCODE -ne 0) { throw "PTC 历史记录补丁不完整（退出码 $LASTEXITCODE）" }
+& portable\node\node.exe _build_repo\portable\patch-tool-schema.mjs portable\app\node_modules\@deepseek-ai --check
+if ($LASTEXITCODE -ne 0) { throw "模型路由补丁不完整（退出码 $LASTEXITCODE）" }
+
 $env:DSH_HOME = Join-Path (Get-Location) "portable\data"
 $env:PATH = (Join-Path (Get-Location) "portable\node") + ";" + $env:PATH
 $outLog = "_smoke.log"

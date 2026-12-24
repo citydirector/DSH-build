@@ -27,7 +27,7 @@
 |---|---|---|---|
 | 数据全部放进程序目录 | `DSH_HOME`、Electron 的 userData / cache / logs 全部落在 `data/`；未设置的 `XDG_*` 指到 `data/xdg/`，遵循 XDG 的插件（如 billion-context）也留在包内，插件自起的 node 进程钉到随包运行时（`BILLION_CONTEXT_NODE`）；不写注册表、不写 C 盘用户目录，删目录即卸载 | 🟢🔵 | `dsh-launcher.cs` · `patch-desktop-portable.mjs`（源码） |
 | 去掉官方强制更新 | 自建桌面端不轮询 Platform，不弹「必须更新」遮罩；产物里没有 electron-updater 来源 | 🔵 | `patch-desktop-update.mjs`（源码） |
-| 只出目录、免安装器工具链 | 跳过 VS C++ Build Tools / Windows SDK 预检和 NSIS 准备步骤（加环境开关，不改上游默认行为） | 🔵 | `patch-desktop-toolchain.mjs`（源码） |
+| 目录构建 | 跳过安装器工具链预检和 NSIS 准备。CI 仍需安装用于编译 Windows 原生 helper 的工具链 | 🔵 | `patch-desktop-toolchain.mjs`（源码） |
 
 ### 2. 更新与插件
 
@@ -52,24 +52,25 @@
 
 > 为什么要随包，而不是装进 profile：上游插件的 peer 是**精确版本**，装在 profile 里的副本每次 harness 升版都会被兼容门禁判为不兼容。`check-peer-pins.mjs` 一直盯着这条约束。
 
-**Computer Use 细节。** 默认走 `@deepseek-ai/dsh-cua-bundle` 链：它注册提供方注册表，并在 Windows 上挂 `dsh-cua-windows` 原生提供方（`native/bin/win-x64/dsh-cua-windows.exe`，按上游步骤发布的 .NET Framework 4.8 helper）。旧的 `computer-use-cua-driver-*` 包仍留在磁盘上，好让已有的自定义 profile 不至于缺包，但默认 profile 不再挂它们——一个 profile 只带一条链。Windows 上原生提供方对 UIA 动作最强；系统级输入（往真实应用里点/打字）需要目标窗口在前台，所以插件按应用逐个申请授权，而不是声称能完全后台控制。已有 profile 只在行形状**有据可查**时才迁移：旧 native 行（`- id: computer-use-cua-native` 加旧 native 包名——正是发行版 desktop profile 写在 `- insert:` 下的形状）与旧的 `computer-use-cua-driver-mcp` 行（id 与包名精确出现在上游自己的会话快照里）。嵌在 `- insert:` 下的插件行不论缩进都能识别；同一段里配对的 `- id: computer-use` 注册表行会随之删除（bundle 自带 `cua-provider-registry`，两份实例会冲突）。显式 `disabled: true`、自定义 `config:` 块、带多余键的行、以及块内夹着用户注释的行，都原样保留并给出告警；已经挂上新链的 profile 一律不动。迁移器把 `@deepseek-ai/dsh-cua-bundle` 追加进 profile `package.json` 的 `dsh.profile.bundles`（bundle 载体只认这个入口，写成插件行会让整份配置装载失败；已经写坏的那种行会在下次启动时被删掉）。回滚：把 `@deepseek-ai/dsh-cua-bundle` 从 profile 的 `dsh.profile.bundles` 里去掉（或把旧行加回来）即可，helper payload 始终只在 `native/bin/win-x64` 里。上游 51a46e154 之后 bundle 已退役：Computer Use 是内置运行时组（注册表、`dsh-cua-windows`、窗口预览转发、app-cast、操作动画），由 `ui-cua` 的 `enabled` 开关控制；profile 的 `dsh.profile.bundles` 里若有 `dsh-cua-bundle`，上游自己的 `migrateCuaBundle` 会在加载时把它换成 `ui-cua` 并写上 `enabled: true`，所以经本仓迁移过的 profile 仍保持开启。一次构建随包哪条链由 `portable/lib/cua-layout.mjs` 判定；要对某个 profile 关闭，用内置插件设置里的 `ui-cua` 开关。
+**Computer Use 细节。** 当前版本通过 `dsh-web-app` 内置这条链，旧版用 `@deepseek-ai/dsh-cua-bundle` 注册提供方注册表，并在 Windows 上挂 `dsh-cua-windows` 原生提供方（`native/bin/win-x64/dsh-cua-windows.exe`，按上游步骤发布的 .NET Framework 4.8 helper）。旧的 `computer-use-cua-driver-*` 包仍留在磁盘上，好让已有的自定义 profile 不至于缺包，但默认 profile 不再挂它们——一个 profile 只带一条链。Windows 上原生提供方对 UIA 动作最强；系统级输入（往真实应用里点/打字）需要目标窗口在前台，所以插件按应用逐个申请授权，而不是声称能完全后台控制。已有 profile 只在行形状**有据可查**时才迁移：旧 native 行（`- id: computer-use-cua-native` 加旧 native 包名——正是发行版 desktop profile 写在 `- insert:` 下的形状）与旧的 `computer-use-cua-driver-mcp` 行（id 与包名精确出现在上游自己的会话快照里）。嵌在 `- insert:` 下的插件行不论缩进都能识别；同一段里配对的 `- id: computer-use` 注册表行会随之删除（bundle 自带 `cua-provider-registry`，两份实例会冲突）。显式 `disabled: true`、自定义 `config:` 块、带多余键的行、以及块内夹着用户注释的行，都原样保留并给出告警；已经挂上新链的 profile 一律不动。迁移器把 `@deepseek-ai/dsh-cua-bundle` 追加进 profile `package.json` 的 `dsh.profile.bundles`（bundle 载体只认这个入口，写成插件行会让整份配置装载失败；已经写坏的那种行会在下次启动时被删掉）。回滚：把 `@deepseek-ai/dsh-cua-bundle` 从 profile 的 `dsh.profile.bundles` 里去掉（或把旧行加回来）即可，helper payload 始终只在 `native/bin/win-x64` 里。上游 51a46e154 之后 bundle 已退役：Computer Use 是内置运行时组（注册表、`dsh-cua-windows`、窗口预览转发、app-cast、操作动画），由 `ui-cua` 的 `enabled` 开关控制；profile 的 `dsh.profile.bundles` 里若有 `dsh-cua-bundle`，上游自己的 `migrateCuaBundle` 会在加载时把它换成 `ui-cua` 并写上 `enabled: true`，所以经本仓迁移过的 profile 仍保持开启。一次构建随包哪条链由 `portable/lib/cua-layout.mjs` 判定；要对某个 profile 关闭，用内置插件设置里的 `ui-cua` 开关。
 
 ### 4. Bug 修复
 
 | 问题 | 修复 | 包 | 脚本 |
 |---|---|---|---|
-| 浏览器里消息渲染不出来 | native 函数 `toString` 在浏览器里是多行输出，lossless-JSON 守卫因此误判；比较前先归一化空白 | 🟢🔵 | `patch-native-code.mjs`（产物） |
+| 浏览器里消息渲染不出来 | 比较原生构造函数时先归一化空白，识别打包器重命名的符号。遇到无法识别的守卫比较时停止构建 | 🟢🔵 | `patch-native-code.mjs`（产物） |
 | v2 会话迁移被拒 | v2→v3 白名单补上历史 kind `instruction-hint`，批量迁移才能做到 0 拒绝 | 🟢🔵 | `patch-native-code.mjs`（产物） |
-| 部分模型路由每次请求都 400 | 去掉 MCP 工具 schema 里的非字符串 enum（例如 cua 的 `enum:[true]`），只认字符串 enum 的路由就不会再整条拒绝 | 🟢🔵 | `patch-tool-schema.mjs`（产物） |
+| Gemini 拒绝工具声明 | 仅在发给 Gemini 的请求副本中移除非字符串枚举。其他模型、已存工具声明和示例保留原始约束 | 🟢🔵 | `patch-tool-schema.mjs`（产物） |
 | 会话写锁失效 | Windows 命名信号量改为对**解析符号链接后的真实路径**取哈希；经 junction / subst / 链接的 DSH_HOME 也能互斥 | 🟢🔵 | `patch-session-lock.mjs`（产物） |
+| 长工具会话耗尽宿主堆内存 | 写入及从 JSONL 恢复时，在内存中压缩较大的嵌套工具参数、结果和元数据，起止事件共享相同参数。磁盘记录保留完整，恢复大会话会多用一些 CPU | 🟢🔵 | `patch-ptc-history.mjs`（产物） |
 | 桌面端沙箱命令一律 `0xC0000142` | Electron 是 GUI 子系统，ACL 沙箱 runner 没有控制台，受限子进程在 DLL 初始化时就退出；现在 runner 会先 `AllocConsole` | 🔵 | `patch-windows-acl-runner-console.mjs`（源码） |
 
 ### 5. 构建适配（用户看不到，但缺了就装不上）
 
 | 改动 | 原因 | 脚本 |
 |---|---|---|
-| 补齐 deploy 漏掉的依赖 | `pnpm deploy` 会漏掉 workspace 包之间的 peer 和 registry 依赖，还会把包装成符号链接（打 zip 时会丢）；补齐后**声明进清单**，否则插件行会被判为未安装 | `patch-peers.mjs` · `patch-dep.mjs` |
-| Windows CUA helper 是构建产物 | 安装态只 `access()` 已有 `native/bin/win-<arch>/dsh-cua-windows.exe` 且**从不编译**。`windows-latest` job 从上游 checkout 里读出上游自己的 `cua-helper-package-windows.yml` 的 run 步骤，按不签名的走法原样执行（locked restore + Protocol.Tests → publish → `cua-helper.json`（schema 1，逐文件 SHA256 + buildKey）→ zip）：签名专用步骤（`if: inputs.sign`）跳过，step output 与 `GITHUB_ENV` 照 GitHub 的语义在步骤间传递；步骤改名、或出现求不了值的 `if` / `env` 表达式，即构建失败。CUA 包在 `packages/computer-use/`（上游 51a46e154 起）或旧的 `packages/experimental/` 下找；两处都没有或都有，构建失败。npm 与便携版按上游 `release-publish.yml` 的方式暂存（放进原本不存在的 `native/bin/win-x64`），并在 tarball 与安装态里按 `cua-helper.json` 逐文件复核；桌面端用上游打包时自编的 helper，补写同格式的 `cua-helper.json`。每次构建前跑只读审计（`patch-cua-ui-locate-bridge.mjs --check`），证明 CUA 源码没有本地注入 | `cua-helper.mjs` · `patch-cua-ui-locate-bridge.mjs` |
+| 补齐并验收部署依赖 | 补齐缺包，声明插件依赖，打包前检查必需包的清单和运行入口 | `patch-peers.mjs` · `patch-dep.mjs` |
+| Windows CUA helper 是构建产物 | 安装态只 `access()` 已有 `native/bin/win-<arch>/dsh-cua-windows.exe` 且**从不编译**。`windows-latest` job 从上游 checkout 里读出上游自己的 `cua-helper-package-windows.yml` 的 run 步骤，按不签名的走法原样执行（locked restore + Protocol.Tests → publish → `cua-helper.json`（schema 1，逐文件 SHA256 + buildKey）→ zip）：签名专用步骤（`if: inputs.sign`）跳过，step output 与 `GITHUB_ENV` 照 GitHub 的语义在步骤间传递；步骤改名、或出现求不了值的 `if` / `env` 表达式，即构建失败。CUA 包在 `packages/computer-use/`（上游 51a46e154 起）或旧的 `packages/experimental/` 下找；两处都没有或都有，构建失败。npm 与便携版按上游 `release-publish.yml` 的方式暂存（放进原本不存在的 `native/bin/win-x64`），并在 tarball 与安装态里按 `cua-helper.json` 逐文件复核；桌面端用上游打包时自编的 helper，补写同格式的 `cua-helper.json`。每次构建前跑只读审计（`audit-cua-source.mjs --check`），证明 CUA 源码没有本地注入 | `cua-helper.mjs` · `audit-cua-source.mjs` |
 | 禁止桌面打包内部重建 | 上游打包会再跑一次 `build:official`，把产物补丁冲掉；关掉内部重建，并重算客户端构建记录 | `patch-desktop-runtime-patch.mjs`（源码） |
 | 现场修复工具 | 已经装好的旧版桌面端，不重装就修掉 `0xC0000142` | `tools/repair-windows-acl-runner-console.mjs` |
 
@@ -79,7 +80,7 @@
 flowchart LR
   U[上游源码] --> S[源码补丁<br/>portable / update / toolchain<br/>runtime-patch / computer-use<br/>browser-use / guest-devtools<br/>pnpm-notifier / acl<br/>node-runtime]
   S --> B[build:official]
-  B --> L[产物补丁<br/>native-code / tool-schema<br/>session-lock]
+  B --> L[产物补丁<br/>native-code / tool-schema<br/>session-lock / ptc-history]
   L --> M[迁移器 + plugin-refresh]
   M --> P[打包<br/>禁止内部重建]
   P --> G[组装绿色包<br/>update.exe / update.json]
@@ -135,6 +136,11 @@ dsh-portable/
 | `dsh.exe --migrate-sessions` | 重跑会话迁移（`DSH_SKIP_SESSION_MIGRATION=1` 可跳过） |
 
 > ⚠️ 会话迁移到 v4 之后，旧版构建读不了这些会话。第一次升到带插件刷新的版本时，用的还是旧的 `update.exe`，所以插件刷新从下一次更新开始生效；在那之前可以先手动跑一次 `--plugins`。
+
+### 可选设置
+
+- 若网关给 Gemini 使用了其他名字，可用 `DSH_GEMINI_SCHEMA_MODELS` 指定精确的模型别名，多项用逗号分隔。`gemini-` 开头或末段为 `/gemini-…` 的模型会自动识别。
+- 桌面启动时，会话迁移默认限时 15 分钟，配置迁移默认限时 5 分钟。可分别通过 `DSH_SESSION_MIGRATION_TIMEOUT_MS` 和 `DSH_PROFILE_MIGRATION_TIMEOUT_MS` 设置正整数毫秒值。迁移中断时会在下次启动重试。
 
 ### 故障排查
 

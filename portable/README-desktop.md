@@ -70,11 +70,17 @@ dsh-desktop/
 |---|---|
 | `patch-desktop-update.mjs` | 产物 manifest 不嵌 Platform 策略（1 处） |
 | `patch-desktop-portable.mjs` | 在 `apps/desktop/src/main.ts` 首行注入便携引导（`desktop-files/dsh-portable-bootstrap.ts`）：DSH_HOME 与 Electron 目录重定向 + 注册表环境刷新（`desktop-files/dsh-user-environment.ts`）+ 按 VERSION 跑一次会话迁移 |
-| `patch-desktop-toolchain.mjs` | 三处“只服务安装器或深层目录”的步骤加显式开关：VS 预检、NSIS 安装器 UI 准备、打包后冒烟 |
+| `patch-desktop-toolchain.mjs` | 目录构建跳过安装器预检和 NSIS 准备。原生 helper 仍需对应的 .NET SDK 或 MSVC。打包后冒烟有独立开关。 |
 | `patch-desktop-runtime-patch.mjs` | 禁止打包流程内部重跑 `build:official`（否则会覆盖已经打好的 P1） |
 | `patch-desktop-guest-devtools.mjs` | 内嵌浏览器页（webview guest）在打包版也允许 DevTools，guest 聚焦时 F12 / Ctrl+Shift+I 打开其独立 DevTools 窗口（2 处） |
 
 复用便携版已有的 `portable/patch-native-code.mjs`（P1：native-code 守卫 + v2→v3 白名单），**必须**打在“已构建的 lib”上、且在运行时段打成 tarball 之前。
+
+P1 识别打包器添加的数字后缀，遇到未知的原生构造函数比较时终止构建。P2 只在向 Gemini 分派请求时转换枚举，代理别名由 `DSH_GEMINI_SCHEMA_MODELS` 指定。P4 在父目录缺失时解析最近的现存上级并发出 `DSH_LOCK_PARENT_MISSING`，其他路径错误直接上报。
+
+桌面端会话和配置迁移默认限时 15 分钟和 5 分钟，分别由 `DSH_SESSION_MIGRATION_TIMEOUT_MS` 和 `DSH_PROFILE_MIGRATION_TIMEOUT_MS` 调整。配置按文件写入同目录的临时文件后再重命名。超时或出错不会写入本次成功标记。
+
+P5 在运行时打包前对会话写入和 JSONL 恢复两处应用 `patch-ptc-history.mjs`。宿主按需解码大型嵌套工具字段。磁盘事件保持原样，旧版仍可读取。上游覆盖两条路径后，可同时移除两端的构建步骤和验收检查，无需迁移数据。
 
 ## 关于“打包后冒烟”
 
@@ -91,7 +97,7 @@ dsh-desktop/
 
 1. 打四组源码补丁（幂等；锚点变了就报错，绝不静默跳过）
 2. `pnpm run build:official`
-3. P1：`patch-native-code.mjs` 扫已构建的 `lib`
+3. 依次处理 P1 原生函数与迁移白名单、P2 Gemini 请求、P4 会话锁、P5 工具历史内存，再刷新客户端构建记录。
 4. 生成会话迁移器 `migrate-sessions-v4.mjs`
 5. 打包：`pnpm --filter @deepseek-ai/dsh-desktop run package:win:x64:unsigned -- --dir`（免签名、只出解包目录；带 `DSH_DESKTOP_SKIP_INTERNAL_BUILD=1`）
 6. 组装绿色包：复制 `win-unpacked` + 写 `portable.flag`/`VERSION`/`update.json` + 放迁移器与 `update.exe` + 不打包任何 `data/`（`DSH_HOME` 由 app 首启创建）

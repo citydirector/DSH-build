@@ -1,14 +1,16 @@
-# portable job：给已部署的上游产物打本地修复（幂等、可自愈；上游修复后自动跳过）。
+# 打补丁前先确认上游产物已生成，任一脚本失败即停止发行。
 # 1. patch-native-code：hasIntrinsicConstructor 的 toString 精确比较在真实浏览器输出带换行，导致全对象
 #    被判非 lossless JSON、消息无法渲染 → 归一化空白后比较（dsh-workflow-ptc 里的内联字面量按上下文多
 #    转义一层）；session v2→v3 迁移白名单补历史 kind "instruction-hint"（v4 批量迁移 0 拒绝的前提）。
 # 2. patch-session-lock：见脚本头注释。
-# 3. patch-tool-schema：MCP 工具 JSON Schema 里的非字符串 enum（如 cua driver 的 verify_state
-#    exists: [true]）会让只认字符串枚举的路由把整条请求打回 400 → 摘掉。
+# 3. patch-tool-schema 仅调整发送给 Gemini 的请求副本。
+# 4. patch-ptc-history 压缩嵌套工具的大字段，磁盘会话保持原样。
 # 输入（env）：UPSTREAM_SHA（迁移器读 DSH_BUILD_COMMIT）
 $ErrorActionPreference = 'Stop'
-foreach ($script in @('patch-native-code', 'patch-session-lock', 'patch-tool-schema')) {
-  node "_build_repo\portable\$script.mjs" portable\app\node_modules\@deepseek-ai
+foreach ($script in @('patch-native-code', 'patch-session-lock', 'patch-tool-schema', 'patch-ptc-history')) {
+  $patchOptions = @()
+  if ($script -eq 'patch-native-code') { $patchOptions += '--require-both' }
+  node "_build_repo\portable\$script.mjs" portable\app\node_modules\@deepseek-ai @patchOptions
   if ($LASTEXITCODE -ne 0) { throw "$script 失败（退出码 $LASTEXITCODE）" }
 }
 

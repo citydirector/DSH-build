@@ -26,6 +26,8 @@ import { RUNTIME_PACKAGES as BROWSER_USE_PACKAGES } from './patch-desktop-browse
 import { parseAsarBuffer, readAsarFile, walkAsarEntries } from './asar-format.mjs'
 // 内置预设引用的插件行：包、入口、@deepseek-ai 依赖闭包都得在运行时段里（与便携版 / npm 同一份判据）
 import { asarAccessor, checkPresetRows } from './check-preset-rows.mjs'
+import { verifyHistory } from './patch-ptc-history.mjs'
+import { patchRoute } from './patch-tool-schema.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -106,12 +108,19 @@ function main() {
   if (existsSync(asarPath)) {
     const fs = asarAccessor(asarPath, 'dsh')
     try {
+      verifyHistory({
+        exists: path => fs.exists(`node_modules/@deepseek-ai/${path}`),
+        read: path => fs.read(`node_modules/@deepseek-ai/${path}`),
+      })
+      notes.push('ok   runtime: PTC history packed on append and JSONL restore')
+      const llm = fs.read('node_modules/@deepseek-ai/dsh-llm/lib/index.js')
+      check(patchRoute(llm) === llm, 'runtime: Gemini request schema projection')
       const rows = checkPresetRows(fs)
       check(rows.presets.length > 0 && rows.checked > 0, 'built-in preset rows found', `${rows.presets.length} presets / ${rows.checked} rows`)
       for (const p of rows.problems) problems.push(`FAIL preset row — ${p}`)
       if (rows.problems.length === 0 && rows.checked > 0) notes.push(`ok   built-in preset rows resolve (${rows.presets.length} presets, ${rows.checked} rows)`)
     } catch (error) {
-      problems.push(`FAIL preset rows — ${error instanceof Error ? error.message : String(error)}`)
+      problems.push(`FAIL runtime patches or preset rows — ${error instanceof Error ? error.message : String(error)}`)
     } finally { fs.close() }
   }
 
@@ -168,7 +177,7 @@ function main() {
     const lockSource = existsSync(join(unpackedRoot, lockEntry))
       ? readFileSync(join(unpackedRoot, lockEntry), 'utf8')
       : readAsarFile(readFileSync(asarPath), lockEntry).toString('utf8')
-    check(lockSource.includes('canonicalLockPath'), 'runtime: session lock name hashes the canonical path')
+    check(lockSource.includes('await canonicalLockPath(path)') && lockSource.includes('DSH_LOCK_PARENT_MISSING'), 'runtime: session lock name hashes the canonical path')
   } catch (error) {
     problems.push(`FAIL session lock surface — ${error instanceof Error ? error.message : String(error)}`)
   }
@@ -192,6 +201,8 @@ function main() {
     const mainSource = readAsarFile(readFileSync(asarPath), 'lib/main.js').toString('utf8')
     check(mainSource.includes('portable.flag'), 'portable bootstrap compiled into lib/main.js')
     check(/session-v4-|MIGRATION_MARKER|migrate-sessions-v4\.mjs/.test(mainSource), 'session-migration hook compiled into lib/main.js')
+    check(mainSource.includes('DSH_SESSION_MIGRATION_TIMEOUT_MS') && mainSource.includes('DSH_PROFILE_MIGRATION_TIMEOUT_MS'),
+      'desktop startup: bounded session and profile migrations')
   } catch (error) {
     problems.push(`FAIL lib/main.js — ${error instanceof Error ? error.message : String(error)}`)
   }
