@@ -1,6 +1,5 @@
 # portable job：断言补进来的东西真在位、且声明进了安装清单。
-# patch-dep 找不到种子时只 warn 不报错（"缺失于 root，跳过"），于是这类洞会静默复发 ——
-# @babel/code-frame、@standard-schema/spec 都是这么漏过去的。文件在位还不够：这些包必须
+# 此处独立复核实际部署树，避免依赖补齐后又被后续步骤移除。文件在位还不够，这些包必须
 # **出现在安装清单里**，否则 profile 的插件行会被判未安装（dsh-app-boot 只认清单的
 # dependencies ∪ peerDependencies），行消失时 stderr 只有 "failed to import"，GUI 应用看不到。
 $ErrorActionPreference = 'Stop'

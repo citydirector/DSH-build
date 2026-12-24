@@ -8,10 +8,12 @@
 // 不跟随符号链接，导致 schemastery 这类包在产物里消失（CI 上能解析、本地却 ERR_MODULE_NOT_FOUND）。
 // 所以对已存在的表项：若是符号链接/联结点，删除并替换成真实副本（lib + package.json）。
 //
-// 最后校验：所有已部署 @deepseek-ai 包的 @deepseek-ai 依赖必须能解析到，否则抛错终止构建，
-// 避免把缺包的坏产物静默发布出去。
+// 最后校验：每个已部署的 @deepseek-ai 包要有清单（name 与目录一致）和声明的运行入口，其
+// @deepseek-ai 依赖与必需 peer 能按 Node 规则解析到（含嵌套副本），否则抛错终止构建。
+// 空目录不算包。第三方依赖由后续的 patch-dep.mjs 按种子校验，这里不查。
 import { readdir, readFile, mkdir, stat, lstat, copyFile, rm } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
+import { missingEntries, readManifest, resolvePackage } from './patch-dep.mjs';
 
 const wsRoot = process.argv[2];
 const target = process.argv[3];
@@ -38,8 +40,9 @@ async function isSymlink(p) {
 }
 
 async function copyDir(src, dst) {
-  await mkdir(dst, { recursive: true });
+  // 先列源目录再建目标：目标若经链接落回源目录内，也不会把新建的目录再复制一遍。
   const entries = await readdir(src, { withFileTypes: true });
+  await mkdir(dst, { recursive: true });
   for (const e of entries) {
     const s = join(src, e.name), d = join(dst, e.name);
     if (e.isDirectory()) await copyDir(s, d);
@@ -67,11 +70,13 @@ for (const pair of wsPkgs) {
   const short = name.slice('@deepseek-ai/'.length);
   const dstDir = join(target, short);
 
-  // 已存在：真实目录保留；符号链接/联结点 → 删除后重新生成真实副本（否则打包被跳过）
-  if (await exists(dstDir)) {
-    if (!(await isSymlink(dstDir))) continue;
+  // 带清单的真实目录保留（完整性在第 3 步查）；没有清单的目录按缺失处理，原地补齐。
+  // 符号链接/联结点（含悬空的）→ 删除后重新生成真实副本（否则打包被跳过）
+  if (await isSymlink(dstDir)) {
     console.log(`[patch] ${short} 是符号链接，替换为真实副本`);
     await rm(dstDir, { recursive: true, force: true });
+  } else if (await exists(join(dstDir, 'package.json'))) {
+    continue;
   }
 
   // 找 build 产物：先 ws 源码 lib，再 hoisted 根 node_modules
@@ -99,22 +104,32 @@ for (const pair of wsPkgs) {
   console.log(`[patch] ${short}${viaHoisted ? ' [hoisted]' : ''}`);
 }
 
-// 3. 校验 @deepseek-ai 依赖完整性
-async function scopedPresent(short) {
-  const d = join(target, short);
-  if (await exists(join(d, 'package.json'))) return true;
-  return await exists(d);
-}
+// 3. 校验 @deepseek-ai 包与依赖完整性
+const targetNM = dirname(target);
+const problems = [];
 const missing = new Set();
-for (const f of await readdir(target)) {
-  const pj = join(target, f, 'package.json');
-  if (!(await exists(pj))) continue;
+const queue = [];
+for (const e of await readdir(target, { withFileTypes: true })) {
+  if (e.name.startsWith('.') || !(e.isDirectory() || e.isSymbolicLink())) continue;
+  queue.push({ dir: join(target, e.name), name: `@deepseek-ai/${e.name}` });
+}
+const visited = new Set(); // 依赖成环时靠它收敛
+while (queue.length > 0) {
+  const { dir, name } = queue.shift();
+  if (visited.has(dir)) continue;
+  visited.add(dir);
   let pkg;
-  try { pkg = JSON.parse(await readFile(pj, 'utf8')); } catch { continue; }
-  const deps = pkg.dependencies || {};
-  for (const dep of Object.keys(deps)) {
+  try { pkg = await readManifest(dir); } catch (error) { problems.push(`${name}: ${error.message}`); continue; }
+  if (pkg === null) { problems.push(`${name}: 缺少 package.json`); continue; }
+  if (pkg.name !== name) problems.push(`${name}: 清单 name 是 ${pkg.name ?? '(空)'}`);
+  const absent = await missingEntries(dir, pkg);
+  if (absent.length > 0) problems.push(`${name}: 缺少入口 ${absent.join(', ')}`);
+  const peers = Object.keys(pkg.peerDependencies ?? {}).filter((d) => !pkg.peerDependenciesMeta?.[d]?.optional);
+  for (const dep of new Set([...Object.keys(pkg.dependencies ?? {}), ...peers])) {
     if (!dep.startsWith('@deepseek-ai/')) continue;
-    if (!(await scopedPresent(dep.slice('@deepseek-ai/'.length)))) missing.add(dep);
+    const found = await resolvePackage(dir, dep, targetNM);
+    if (found !== null) queue.push({ dir: found, name: dep });
+    else if (!pkg.optionalDependencies?.[dep]) missing.add(dep);
   }
 }
 
@@ -122,6 +137,7 @@ console.log(`[patch] patched ${patched} packages`);
 if (noBuild.length) {
   console.warn(`[patch] 警告: 以下 workspace 包在源码与 hoisted 均无 build 产物（可能为 demo/test 入口）: ${noBuild.join(', ')}`);
 }
-if (missing.size) {
-  throw new Error(`[patch] 部署缺失 @deepseek-ai 依赖: ${Array.from(missing).join(', ')}。deploy/peers 补齐不完整，终止构建以免发布坏包。`);
+if (missing.size) problems.unshift(`部署缺失 @deepseek-ai 依赖: ${Array.from(missing).join(', ')}`);
+if (problems.length) {
+  throw new Error(`[patch] deploy/peers 补齐不完整，终止构建以免发布坏包：\n  ${problems.join('\n  ')}`);
 }

@@ -7,7 +7,8 @@ import { mkdtemp, writeFile, mkdir, rm, stat, symlink, lstat } from 'node:fs/pro
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawn } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
+import { closeSync, openSync, readFileSync } from 'node:fs';
 
 const repo = dirname(dirname(fileURLToPath(import.meta.url)));
 const script = join(repo, 'portable', 'patch-peers.mjs');
@@ -77,14 +78,14 @@ async function fixture({ hoistedHas = true } = {}) {
   return { base, wsRoot: join(base, 'root'), target: deployScope };
 }
 
-function runScript(wsRoot, target) {
-  return new Promise((resolve) => {
-    const p = spawn(process.execPath, [script, wsRoot, target], { stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '', err = '';
-    p.stdout.on('data', (d) => { out += d; });
-    p.stderr.on('data', (d) => { err += d; });
-    p.on('close', (code) => resolve({ code, out, err }));
-  });
+// 输出走文件句柄而不是管道：受限环境下管道式 spawn 会 EPERM。
+async function runScript(wsRoot, target) {
+  const log = join(dirname(wsRoot), 'run.log');
+  const fd = openSync(log, 'w');
+  const r = spawnSync(process.execPath, [script, wsRoot, target], { stdio: ['ignore', fd, fd], timeout: 60000 });
+  closeSync(fd);
+  const out = readFileSync(log, 'utf8');
+  return { code: r.status, out, err: '' };
 }
 async function existsDir(p) { try { await stat(p); return true; } catch { return false; } }
 
@@ -143,7 +144,7 @@ async function existsDir(p) { try { await stat(p); return true; } catch { return
   await writeFile(join(srcSche, 'lib', 'index.mjs'), 'export default {};\n');
   // 目标里 schemastery 建为【符号链接】指向源码（模拟 pnpm deploy 的联结点）
   const targetSche = join(f.target, 'schemastery');
-  await symlink(join(srcSche, 'lib'), targetSche, 'dir');
+  await symlink(join(srcSche, 'lib'), targetSche, 'junction');
   // 目标里其他依赖保持自足，单独验证 schemastery 从链接变真实
   await mkdir(join(f.target, 'cosmokit', 'lib'), { recursive: true });
   await writeFile(join(f.target, 'cosmokit', 'lib', 'index.mjs'), 'export default {};\n');
@@ -158,6 +159,76 @@ async function existsDir(p) { try { await stat(p); return true; } catch { return
   ok(!st.isSymbolicLink(), '场景4: schemastery 已不再是符号链接');
   ok(await existsDir(join(targetSche, 'lib', 'index.mjs')), '场景4: 真实副本含 lib 产物');
   await rm(f.base, { recursive: true, force: true });
+}
+
+// ---- 场景 5：完整性校验的应拒绝与应通过 ----
+/** 在自足的目标上改一处，返回脚本结果。 */
+async function withTarget(mutate) {
+  const f = await fixture({ hoistedHas: true });
+  const r0 = await runScript(f.wsRoot, f.target);
+  if (r0.code !== 0) throw new Error(r0.out);
+  await mutate(f);
+  const r = await runScript(f.wsRoot, f.target);
+  await rm(f.base, { recursive: true, force: true });
+  return r;
+}
+async function addPackage(dir, name, extra = {}) {
+  await mkdir(join(dir, 'lib'), { recursive: true });
+  await writeFile(join(dir, 'lib', 'index.mjs'), 'export default {};\n');
+  await writeJson(join(dir, 'package.json'), { name, version: '1.0.0', main: 'lib/index.mjs', ...extra });
+}
+
+{
+  const r = await withTarget((f) => mkdir(join(f.target, 'ghost')));
+  ok(r.code !== 0 && r.out.includes('ghost'), '场景5: 无来源的空目录被拒绝');
+}
+{
+  const r = await withTarget(async (f) => {
+    await rm(join(f.target, 'cosmokit'), { recursive: true, force: true });
+    await mkdir(join(f.target, 'cosmokit'));
+  });
+  ok(r.code === 0 && r.out.includes('[patch] cosmokit'), '场景5: 有来源的空目录被补齐');
+}
+{
+  const r = await withTarget((f) => rm(join(f.target, 'cosmokit', 'lib', 'index.mjs')));
+  ok(r.code !== 0 && r.out.includes('lib/index.mjs'), '场景5: 缺入口文件被拒绝');
+}
+{
+  const r = await withTarget((f) => writeFile(join(f.target, 'cosmokit', 'package.json'), '{'));
+  ok(r.code !== 0 && r.out.includes('JSON'), '场景5: 损坏的清单被拒绝');
+}
+{
+  const r = await withTarget((f) => addPackage(join(f.target, 'alias'), '@deepseek-ai/other'));
+  ok(r.code !== 0 && r.out.includes('name'), '场景5: 清单名与目录不符被拒绝');
+}
+{
+  const r = await withTarget((f) => addPackage(join(f.target, 'sub'), '@deepseek-ai/sub', {
+    exports: { '.': './lib/index.mjs', './x': './lib/x.mjs' },
+  }));
+  ok(r.code !== 0 && r.out.includes('lib/x.mjs'), '场景5: 缺失的 lib 子路径入口被拒绝');
+}
+{
+  const r = await withTarget((f) => addPackage(join(f.target, 'peer'), '@deepseek-ai/peer', {
+    peerDependencies: { '@deepseek-ai/nowhere': '*' },
+  }));
+  ok(r.code !== 0 && r.out.includes('nowhere'), '场景5: 缺失的必需 peer 被拒绝');
+}
+{
+  const r = await withTarget(async (f) => {
+    const dir = join(f.target, 'a');
+    await addPackage(dir, '@deepseek-ai/a', {
+      exports: {
+        '.': { types: './lib/types/none.d.ts', default: './lib/index.mjs' },
+        './cordis.patch.yml': './cordis.patch.yml',
+      },
+      dependencies: { '@deepseek-ai/b': '*', '@deepseek-ai/nested': '*' },
+      peerDependencies: { '@deepseek-ai/nowhere': '*' },
+      peerDependenciesMeta: { '@deepseek-ai/nowhere': { optional: true } },
+    });
+    await addPackage(join(f.target, 'b'), '@deepseek-ai/b', { dependencies: { '@deepseek-ai/a': '*' } });
+    await addPackage(join(dir, 'node_modules', '@deepseek-ai', 'nested'), '@deepseek-ai/nested');
+  });
+  ok(r.code === 0, '场景5: 循环依赖、嵌套副本、types/资源子路径、可选 peer 不误报' + (r.code === 0 ? '' : r.out));
 }
 
 console.log(failures === 0 ? '\n✅ 全部通过' : `\n❌ ${failures} 个失败`);

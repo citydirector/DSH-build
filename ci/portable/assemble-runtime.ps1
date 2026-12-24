@@ -30,8 +30,7 @@ Invoke-Native 'pnpm deploy' {
 #     node_modules/.ignored（11.27 不做这件事）。deploy 只认 @deepseek-ai/dsh 那棵子树，
 #     被判无关而搬走的 1170 个包里就有 @trycua/cua-driver、@ubjs/*、chrome-devtools-mcp、
 #     @babel/code-frame、@standard-schema/spec —— 全是第 4、6 步要从根 node_modules 复制的东西。
-#     搬走之后 patch-dep 只会"缺失于 root，跳过"，随包少了 Cua Driver SDK，直到 assert-shipped
-#     才在最后一步报错。先把它们搬回去，根 node_modules 就回到 install 结束时的样子。
+#     先恢复提升到根目录的依赖，后续补齐步骤才能解析完整依赖树。
 Invoke-Native 'restore-ignored' { node _build_repo\ci\portable\restore-ignored.mjs node_modules }
 
 # 2. 会话代际迁移器：把上游 scripts/migrate-sessions-to-v4.ts 打成随包分发的单文件 ESM
