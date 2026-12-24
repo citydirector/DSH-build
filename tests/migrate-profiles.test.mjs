@@ -171,7 +171,8 @@ test('一个 profile 读不动不影响另一个 profile 的迁移', () => {
   mkdirSync(join(web, 'cordis.patch.yml'), { recursive: true })   // 读不动：它不是文件
   const runtime = devRuntime(root)
   const outcome = migrateAllProfiles({ home, runtime, log: () => {} })
-  assert.equal(outcome.failed, 0, '读不动的那个降级成无变化，不算失败')
+  assert.equal(outcome.failed, 1, '保留读取错误，使启动器下次可以重试')
+  assert.equal(main(['--home', home, '--runtime', runtime], () => {}), 1)
   assert.deepEqual(outcome.results.map(item => item.profile), ['desktop', 'web'])
   assert.equal(outcome.results.find(item => item.profile === 'web').changed, false)
   assert.equal(outcome.results.find(item => item.profile === 'desktop').changed, true)
@@ -192,11 +193,11 @@ test('main 在没有 profiles 目录时返回 0（不是失败）', () => {
   assert.equal(main(['--home', join(root, 'nothing'), '--runtime', runtime], () => {}), 0)
 })
 
-test('main 在运行时目录不存在时返回 0，配置保持原样', () => {
+test('main 在运行时目录不存在时返回 1 供下次重试，配置保持原样', () => {
   const { root, home, file } = makeHome()
   const before = readFileSync(file, 'utf8')
   const code = main(['--home', home, '--runtime', join(root, 'nowhere')], () => {})
-  assert.equal(code, 0)
+  assert.equal(code, 1)
   assert.equal(readFileSync(file, 'utf8'), before)
 })
 
@@ -209,4 +210,3 @@ test('main 成功迁移时返回 0 并打印改了什么', () => {
   assert.ok(lines.some(line => line.includes('modelSelectionSettings')), lines.join('\n'))
   assert.match(readFileSync(file, 'utf8'), /modelSelection: true/u)
 })
-

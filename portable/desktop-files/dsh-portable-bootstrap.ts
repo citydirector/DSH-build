@@ -17,6 +17,12 @@
  * used to live in update.exe's plugin preflight, which meant a failed preflight
  * silently left the old configuration behind and the freshly installed runtime then
  * failed to mount its presets.
+ *
+ * Both migrators run synchronously before the first window, so each has a deadline:
+ * DSH_SESSION_MIGRATION_TIMEOUT_MS (default 15 minutes) and
+ * DSH_PROFILE_MIGRATION_TIMEOUT_MS (default 5 minutes), the same limits dsh.exe uses.
+ * A migration that times out or fails records no marker and runs again on the next
+ * launch; startup continues either way.
  */
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
@@ -33,6 +39,12 @@ export const MIGRATION_MARKER_DIRECTORY = '.migrations'
 
 /** Records which runtime version last migrated the profiles; see migrateProfilesOnce. */
 const PROFILE_MARKER = 'profile-compat.done'
+
+const SESSION_MIGRATION_TIMEOUT_MS = 15 * 60 * 1000
+const PROFILE_MIGRATION_TIMEOUT_MS = 5 * 60 * 1000
+
+/** Largest delay a Node timer accepts. */
+const MAX_TIMEOUT_MS = 2_147_483_647
 
 /** Outcome of bootstrapping one process. */
 export interface PortableBootstrapResult {
@@ -74,6 +86,38 @@ function readGlue(exeDirectory: string): string {
   } catch {
     return ''
   }
+}
+
+/**
+ * A migration deadline in milliseconds. Only a positive integer overrides the
+ * default: spawnSync reads 0 as "no timeout", which would allow an unbounded hang.
+ */
+function migrationTimeout(variable: string, fallback: number): number {
+  const raw = process.env[variable]?.trim()
+  if (!raw) return fallback
+  const value = Number(raw)
+  if (/^\d+$/u.test(raw) && value > 0 && value <= MAX_TIMEOUT_MS) return value
+  console.warn(`portable bootstrap: ignoring ${variable}=${raw}; expected 1..${MAX_TIMEOUT_MS} milliseconds, using ${fallback}`)
+  return fallback
+}
+
+/**
+ * Why a migrator run did not succeed, or undefined when it did. `error` is checked
+ * before `status`: a child that traps the kill signal can still exit 0 after its deadline.
+ */
+function migrationFailure(
+  result: { readonly error?: Error; readonly status: number | null; readonly signal: string | null },
+  timeout: number,
+): string | undefined {
+  if (result.error !== undefined) {
+    return (result.error as NodeJS.ErrnoException).code === 'ETIMEDOUT'
+      ? `timed out after ${timeout} ms`
+      : `could not run: ${result.error.message}`
+  }
+  if (result.status === 0) return undefined
+  return result.status === null
+    ? `was terminated by ${String(result.signal)}`
+    : `exited with status ${result.status}`
 }
 
 /** Point every Electron-owned directory at the package instead of the user profile. */
@@ -145,16 +189,25 @@ function migrateSessionsOnce(dataRoot: string, exeDirectory: string): boolean {
   if (existsSync(marker)) return false
   const migrator = join(process.resourcesPath, 'dsh-build', 'migrate-sessions-v4.mjs')
   if (!existsSync(migrator)) return false
+  const timeout = migrationTimeout('DSH_SESSION_MIGRATION_TIMEOUT_MS', SESSION_MIGRATION_TIMEOUT_MS)
   const result = spawnSync(process.execPath, [migrator, '--sessions-dir', join(dataRoot, 'sessions')], {
     env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', DSH_HOME: dataRoot },
     stdio: 'ignore',
+    timeout,
+    killSignal: 'SIGKILL',
   })
-  mkdirSync(markerDirectory, { recursive: true })
-  if (result.status !== 0) {
-    console.error(`portable bootstrap: session migration exited with status ${String(result.status)}`)
+  const failure = migrationFailure(result, timeout)
+  if (failure !== undefined) {
+    console.error(`portable bootstrap: session migration ${failure}`)
     return false
   }
-  writeFileSync(marker, `${new Date().toISOString()}\n`)
+  // An unwritable marker only costs a rerun next launch; it must not stop startup.
+  try {
+    mkdirSync(markerDirectory, { recursive: true })
+    writeFileSync(marker, `${new Date().toISOString()}\n`)
+  } catch (error) {
+    console.error(`portable bootstrap: could not record the session migration: ${String(error)}`)
+  }
   return true
 }
 
@@ -189,23 +242,31 @@ function migrateProfilesOnce(dataRoot: string, exeDirectory: string): boolean {
   if (!existsSync(migrator)) return false
   const runtimeDirectory = join(process.resourcesPath, 'app.asar', 'dsh')
   if (!existsSync(runtimeDirectory)) return false
+  const timeout = migrationTimeout('DSH_PROFILE_MIGRATION_TIMEOUT_MS', PROFILE_MIGRATION_TIMEOUT_MS)
   const result = spawnSync(process.execPath, [migrator, '--home', dataRoot, '--runtime', runtimeDirectory], {
     env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', DSH_HOME: dataRoot },
     // Not 'inherit': this is a GUI process, and every launch would flash a console.
     // Piped instead, so a failure still leaves something to read in the log.
     stdio: 'pipe',
     encoding: 'utf8',
+    timeout,
+    killSignal: 'SIGKILL',
   })
-  mkdirSync(markerDirectory, { recursive: true })
-  if (result.status !== 0) {
+  const failure = migrationFailure(result, timeout)
+  if (failure !== undefined) {
     const detail = (result.stderr ?? '').trim().split(/\r?\n/u).filter(Boolean).join(' | ')
-    console.error(`portable bootstrap: profile migration exited with status ${String(result.status)}${detail === '' ? '' : ': ' + detail}`)
+    console.error(`portable bootstrap: profile migration ${failure}${detail === '' ? '' : ': ' + detail}`)
     return false
   }
   if (result.stdout !== undefined && result.stdout.trim() !== '') {
     console.log(`portable bootstrap: ${result.stdout.trim().split(/\r?\n/u).join(' | ')}`)
   }
-  writeFileSync(marker, `${stamp}\n`)
+  try {
+    mkdirSync(markerDirectory, { recursive: true })
+    writeFileSync(marker, `${stamp}\n`)
+  } catch (error) {
+    console.error(`portable bootstrap: could not record the profile migration: ${String(error)}`)
+  }
   return true
 }
 

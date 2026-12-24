@@ -11,7 +11,8 @@
 //   2. 文本锚点，不 parse 也不 dump。这份文件里有用户手写的注释，YAML round-trip 会把它们全冲掉。
 //   3. 幂等 + 保守：已经是目标状态就一个字节都不写；判据说不清（包解析不到、源码读不出）
 //      就原样保留并回报，绝不猜着改。改坏了用户起不来，比不改更糟。
-import { readFileSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 
@@ -104,6 +105,21 @@ function indentWidth(line) {
 /** 是否是 YAML 列表项起点（`- foo`，或只有 `-` 的续行）。 */
 function isListItem(line) {
   return /^[ \t]*-[ \t]*\S/u.test(line) || /^[ \t]*-[ \t]*$/u.test(line)
+}
+
+/** A timeout may kill the migrator during a write. Publish each complete file in one rename. */
+function replaceConfig(file, text) {
+  // Preserve a profile that links out to a shared configuration file.
+  const target = realpathSync(file)
+  const stage = `${target}.${randomUUID()}.tmp`
+  const { mode } = statSync(target)
+  try {
+    writeFileSync(stage, text, { flag: 'wx', mode: mode & 0o777, flush: true })
+    renameSync(stage, target)
+  } catch (error) {
+    if (error.code !== 'EEXIST') rmSync(stage, { force: true })
+    throw error
+  }
 }
 
 /**
@@ -705,7 +721,7 @@ function ensureProfileBundle(profileDirectory, bundle, changes, warnings) {
   const bundles = Array.isArray(profile.bundles) ? profile.bundles : (profile.bundles = [])
   if (bundles.includes(bundle)) return false
   bundles.push(bundle)
-  writeFileSync(file, JSON.stringify(manifest, null, 2) + '\n')
+  replaceConfig(file, JSON.stringify(manifest, null, 2) + '\n')
   changes.push({ kind: 'computer-use', detail: bundle + ' 加入 profile 的 dsh.profile.bundles（bundle 只认这个入口）' })
   return true
 }
@@ -720,17 +736,13 @@ export function migrateProfile(profileDirectory, runtime) {
   let text
   try {
     text = readFileSync(file, 'utf8')
-  } catch {
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
     return { file, changed: false, changes: [], warnings: [] }
   }
   const result = migratePatchText(text, runtime)
-  let changed = false
-  if (result.text !== text) {
-    writeFileSync(file, result.text)
-    changed = true
-  }
-  if (result.needsBundle === true && ensureProfileBundle(profileDirectory, CUA_BUNDLE, result.changes, result.warnings)) {
-    changed = true
-  }
-  return { file, changed, changes: result.changes, warnings: result.warnings }
+  // Keep the old YAML until any required manifest update has been published.
+  const bundled = result.needsBundle === true && ensureProfileBundle(profileDirectory, CUA_BUNDLE, result.changes, result.warnings)
+  if (result.text !== text) replaceConfig(file, result.text)
+  return { file, changed: bundled || result.text !== text, changes: result.changes, warnings: result.warnings }
 }

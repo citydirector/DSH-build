@@ -18,7 +18,7 @@
 //
 // 退出码：
 //   0  无需迁移，或全部迁移完成（含「改了但读不完全」的警告）
-//   1  至少一个 profile 迁移抛错（配置保持原样，调用方只记日志，绝不拦启动）
+//   1  迁移失败或运行时缺失，调用方不写成功标记，下次可重试
 //   2  参数不全（调用方传错了，不是用户的问题）
 import { existsSync, readdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -84,7 +84,7 @@ export function migrateAllProfiles({ home, runtime, profiles, log = () => {} }) 
       failed++
       const detail = error instanceof Error ? error.message : String(error)
       results.push({ profile: profile.name, changed: false, changes: [], warnings: [], error: detail })
-      log('  [' + profile.name + '] 迁移失败，配置保持原样：' + detail)
+      log('  [' + profile.name + '] 迁移失败，下次启动重试：' + detail)
     }
   }
   return { results, failed }
@@ -106,7 +106,7 @@ export function main(argv = process.argv.slice(2), log = console.log) {
   }
   if (!existsSync(runtime)) {
     console.error('运行时目录不存在：' + runtime + '，跳过配置迁移。')
-    return 0
+    return 1
   }
   // createRuntime 自己会在运行时里 resolve 包；这里先兜一层，让它抛错时不至于连 profile 名都报不出来。
   let outcome
@@ -114,7 +114,7 @@ export function main(argv = process.argv.slice(2), log = console.log) {
     outcome = migrateAllProfiles({ home, runtime, profiles: options.profiles, log })
   } catch (error) {
     console.error('配置迁移未执行：' + (error instanceof Error ? error.message : String(error)))
-    return 0
+    return 1
   }
   const changed = outcome.results.filter(item => item.changed).length
   const warned = outcome.results.filter(item => item.warnings.length > 0).length
