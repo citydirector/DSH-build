@@ -1,120 +1,176 @@
 // patch-native-code.mjs <target-node_modules>
 //
-// 在构建产物上应用两处本地修复（幂等、可自愈：模式不存在即跳过）。
+// 用法: node portable/patch-native-code.mjs <target-node_modules 或已构建的上游根目录>
 //
-// 1. native-code 比较前要归一化空白：真实浏览器把 native 函数的 Function.prototype.toString
-//    输出成多行、Node 输出单行，浏览器端 walkJsonValue 会把普通对象误判成非 lossless JSON，
-//    assistant stream chunk 校验随之全失败（消息渲染不出来）。
-//    同一模式还内联在字符串字面量里（dsh-workflow-ptc 把 guest 源码整段塞进双引号字符串），
-//    注入裸引号会提前终止字符串 → 该 preset 挂载失败，所以按上下文给两种注入形式
-//    （PATCH_PLAIN / PATCH_ESCAPED，解码后等价）。
+// 在构建产物上应用两处本地修复（幂等、可自愈）。两处判定互相独立，任一处遇到认不出的目标形态
+// 就退出码 1 且一个文件都不写，不发半补丁包。
 //
-// 2. session 迁移 v2→v3 的 SOURCE_KINDS 白名单缺历史 kind "instruction-hint"（旧版 DSH 注入的
-//    AGENTS.md 提示消息用它）。改动点只有这一处，但 v2 会话必须先过 v2→v3 才能到 v4，所以它是
-//    批量迁移器能 0 拒绝的前置条件；缺了会抛 "cannot safely transform unclassified message source"。
-//// 用法: node patch-native-code.mjs <target-node_modules>
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+// 1. Why: 上游 hasIntrinsicConstructor（ptc-runtime-node 的 json-wire、tools 的 json-schema、cordis-host-runner
+//    的 guard）把 native 函数的 toString 结果与单行模板精确比较。浏览器输出多行，普通对象被误判成非
+//    lossless JSON，assistant stream chunk 校验随之全失败（消息渲染不出来）。比较前归一化空白即可。
+//    - 打包器会给重名符号加 $1 之类的后缀（intrinsicReflectApply$1），原符号原样保留。
+//    - 源码可能整段内嵌在字符串字面量里（dsh-workflow-ptc 的 guest 源码），注入片段按嵌套层数转义。
+//    - 「目标」只认与 `function ${name}() { [native code] }` 做相等比较的代码。第三方展示代码里的
+//      '[native code]'（如 Inspector 的 DevTools 资源）不是目标，不改也不报错。
+//    不整体改写 Function.prototype.toString：那会改变上游之外所有代码的行为。
+//
+// 2. Why: session 迁移 v2→v3 的 SOURCE_KINDS 白名单缺历史 kind "instruction-hint"（旧版 DSH 注入的
+//    AGENTS.md 提示消息用它）。v2 会话必须先过 v2→v3 才能到 v4，缺了会抛
+//    "cannot safely transform unclassified message source"。
+import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const BS = String.fromCharCode(92);
 /** 注入片段（普通代码上下文）。 */
 const PATCH_PLAIN = '.replace(/' + BS + 's+/g, " ")';
-/** 注入片段（字符串字面量内部，多转义一层）。
- *  只服务于 dsh-workflow-ptc 的 guest 源码；上游 cfe24186a1（#10511）已删除该包。
- *  到期：main 的 upstream.pin 越过 cfe24186a1 后，连同匹配它的模式与 verify-desktop 的 workflow-ptc 检查一起删除。 */
-const PATCH_ESCAPED = '.replace(/' + BS + BS + 's+/g, ' + BS + '" ' + BS + '")';
 
-const NATIVE_PATTERNS = [
-  {
-    re: /Function\.prototype\.toString\.call\(([^)]*)\)(\s*===\s*)(`[^`]*\[native code\][^`]*`)/g,
-    build: (arg, eq, tmpl) => `Function.prototype.toString.call(${arg})${PATCH_PLAIN}${eq}${tmpl}`,
-  },
-  {
-    re: /intrinsicReflectApply\(intrinsicFunctionToString,\s*([^,)]*),\s*\[\]\)(\s*===\s*)(`[^`]*\[native code\][^`]*`)/g,
-    build: (arg, eq, tmpl) => `intrinsicReflectApply(intrinsicFunctionToString, ${arg}, [])${PATCH_PLAIN}${eq}${tmpl}`,
-  },
-];
+/** 注入文本按字面量嵌套层数转义：每层反斜杠加倍、双引号转义。 */
+function escapeForLiteral(text, depth) {
+  let out = text;
+  for (let i = 0; i < depth; i++) out = out.split(BS).join(BS + BS).split('"').join(BS + '"');
+  return out;
+}
 
-// 注意 `\[[\s\S]{0,400}?` 这一段：7bfbd33 重构时被写成 `\[\[\s\S\]`（多转义了一层括号），
-// 那是一个匹配字面量 "[[<空白><非空白>]]" 的正则，对真实代码永远为 false —— 于是「已打过补丁」
-// 判定失效、补丁 2 不再幂等（对已打补丁的文件再插一行），unmatched 安全网也一起哑掉。
-// tests/patch-native-code.test.mjs 场景 4 现在会拦住这类回归。
-// 引号两侧皆认（["']）：上游源码是单引号、打包产物是双引号，两种注入形态都要能被认回来。
-export const ALREADY_SOURCE_KINDS = /SOURCE_KINDS\s*=\s*new Set\(\[[\s\S]{0,400}?["']instruction-hint["']/;
+// 到期说明：嵌套转义只服务于 dsh-workflow-ptc 的 guest 源码；上游 cfe24186a1（#10511）已删除该包。
+// main 的 upstream.pin 越过 cfe24186a1 后，连同 verify-desktop 的 workflow-ptc 检查一起删除。
+const MARKERS = [0, 1, 2, 3].map((depth) => ({ depth, text: escapeForLiteral(PATCH_PLAIN, depth) }));
 
-/**
- * 该偏移是否位于一个 JS 字符串/模板字面量内部（只扫描注释、引号与反斜杠转义）。
- * 判断存疑时倾向返回 true：转义比破坏产物安全。
- * @param {string} raw 源码
- * @param {number} offset 目标偏移
- * @returns {boolean} 是否位于字面量内部
- */
-function insideStringLiteral(raw, offset) {
-  let quote = null;
-  for (let i = 0; i < offset; i++) {
-    const c = raw[i];
-    if (quote !== null) {
-      if (c === BS) { i++; continue; }
-      if (c === quote) quote = null;
-      continue;
-    }
-    if (c === '/' && raw[i + 1] === '/') { i = raw.indexOf('\n', i); if (i < 0) return false; continue; }
-    if (c === '/' && raw[i + 1] === '*') { i = raw.indexOf('*/', i); if (i < 0) return false; i++; continue; }
-    if (c === '"' || c === "'" || c === '`') { quote = c; continue; }
+const REGEX_AFTER_WORD = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
+
+/** 斜杠处若是正则字面量，返回收尾斜杠的偏移，否则 -1（按除号处理）。 */
+function regexEnd(code, at) {
+  let i = at - 1;
+  while (i >= 0 && /\s/.test(code[i])) i--;
+  if (i >= 0 && !'(,=:[!&|?{};+-*%<>~^}'.includes(code[i])) {
+    const word = /[A-Za-z_$][\w$]*$/.exec(code.slice(Math.max(0, i - 11), i + 1));
+    if (!word || !REGEX_AFTER_WORD.has(word[0])) return -1;
   }
-  return quote !== null;
+  let inClass = false;
+  for (let j = at + 1; j < code.length && code[j] !== '\n'; j++) {
+    if (code[j] === BS) j++;
+    else if (code[j] === '[') inClass = true;
+    else if (code[j] === ']') inClass = false;
+    else if (code[j] === '/' && !inClass) return j;
+  }
+  return -1;
 }
 
-/** 注入文本再转义一层：反斜杠加倍、双引号转义。 */
-function escapeForLiteral(text) {
-  return text.split(BS).join(BS + BS).split('"').join(BS + '"');
+/** 扫出注释与字符串字面量正文的区间；模板的 ${...} 内部算代码。 */
+function lexRanges(code) {
+  const ranges = [];
+  const braces = []; // true = 该花括号是模板插值
+  const template = (from) => {
+    let i = from;
+    for (; i < code.length; i++) {
+      if (code[i] === BS) i++;
+      else if (code[i] === '`') break;
+      else if (code[i] === '$' && code[i + 1] === '{') { braces.push(true); ranges.push({ from, to: i }); return i + 1; }
+    }
+    ranges.push({ from, to: i });
+    return i;
+  };
+  for (let i = 0; i < code.length; i++) {
+    const c = code[i];
+    if (c === '/' && (code[i + 1] === '/' || code[i + 1] === '*')) {
+      const close = code[i + 1] === '/' ? '\n' : '*/';
+      let end = code.indexOf(close, i + 2);
+      if (end < 0) end = code.length;
+      ranges.push({ from: i, to: end, comment: true });
+      i = end + close.length - 1;
+    } else if (c === '/') {
+      const end = regexEnd(code, i);
+      if (end >= 0) i = end;
+    } else if (c === '"' || c === "'") {
+      let j = i + 1;
+      // 引号串不能裸换行：到行尾即收口，扫描误判不会扩散到后面的行
+      for (; j < code.length && code[j] !== c && code[j] !== '\n'; j++) if (code[j] === BS) j++;
+      ranges.push({ from: i + 1, to: j });
+      i = j;
+    } else if (c === '`') i = template(i + 1);
+    else if (c === '{') braces.push(false);
+    else if (c === '}' && braces.pop()) i = template(i + 1);
+  }
+  return ranges;
 }
+
+const SIMPLE_ESCAPES = { n: '\n', r: '\r', t: '\t' };
+
+/** 解一层转义，同时把 offset 映射到解码后的位置。 */
+function decodeLiteral(body, offset) {
+  let text = '';
+  let at = 0;
+  for (let i = 0; i < body.length; i++) {
+    if (i <= offset) at = text.length;
+    if (body[i] !== BS) { text += body[i]; continue; }
+    const next = body[++i] ?? '';
+    text += SIMPLE_ESCAPES[next] ?? next;
+  }
+  return { text, at };
+}
+
+/** 偏移处的上下文：嵌了几层字符串字面量、最里层是否在注释中。 */
+function contextAt(code, offset, ranges = lexRanges(code)) {
+  const range = ranges.find((r) => offset >= r.from && offset < r.to);
+  if (!range) return { depth: 0, comment: false };
+  if (range.comment) return { depth: 0, comment: true };
+  const { text, at } = decodeLiteral(code.slice(range.from, range.to), offset - range.from);
+  const inner = contextAt(text, at);
+  return { depth: inner.depth + 1, comment: inner.comment };
+}
+
+// 守卫模板：`function ${name}() { [native code] }`，或等价的字符串拼接写法。
+const GUARD_TEXT = /(?:\\*`function \\*\$\{[\w$]+\}\(\) \{ \[native code\] \}\\*`|\\*["']function \\*["']\s*\+\s*[\w$]+\s*\+\s*\\*["']\(\) \{ \[native code\] \}\\*["'])/g;
+// 认识的调用形态；$\d+ 是打包器给重名符号加的后缀。
+const KNOWN_CALL = /(?:(?<![\w$.])Function\.prototype\.toString\.call\(\s*[\w$.]+\s*\)|(?<![\w$.])intrinsicReflectApply(?:\$\d+)?\(\s*intrinsicFunctionToString(?:\$\d+)?,\s*[\w$.]+,\s*\[\]\s*\))$/;
 
 /**
  * 只处理一个文件的补丁 1（native-code）。
  * @param {string} raw 源码
- * @returns {{out: string, patched: boolean, already: boolean, brokenRepaired: boolean, literal: boolean}}
+ * @returns {{out: string, patched: number, already: number, healed: number, nested: boolean, unknown: number[]}}
  */
 function patchNative(raw) {
-  let out = raw;
-  let patched = false;
-  let literal = false;
-  for (const p of NATIVE_PATTERNS) {
-    out = out.replace(new RegExp(p.re.source, p.re.flags), (match, arg, eq, tmpl, offset, whole) => {
-      const built = p.build(arg, eq, tmpl);
-      patched = true;
-      if (insideStringLiteral(whole, offset)) { literal = true; return escapeForLiteral(built); }
-      return built;
-    });
-  }
-  // 自愈：字面量内部被写成裸引号（2026-09-24 之前的历史产物，会提前终止字符串）
-  let brokenRepaired = false;
-  let from = 0;
-  for (;;) {
-    const at = out.indexOf(PATCH_PLAIN, from);
-    if (at < 0) break;
-    const tail = out.slice(at + PATCH_PLAIN.length);
-    if (/^\s*===/.test(tail) && insideStringLiteral(out, at)) {
-      out = out.slice(0, at) + PATCH_ESCAPED + out.slice(at + PATCH_PLAIN.length);
-      brokenRepaired = true;
-      from = at + PATCH_ESCAPED.length;
+  const result = { out: raw, patched: 0, already: 0, healed: 0, nested: false, unknown: [] };
+  const guard = new RegExp(GUARD_TEXT);
+  let ranges;
+  for (let match; (match = guard.exec(result.out));) {
+    const code = result.out;
+    const head = code.slice(Math.max(0, match.index - 400), match.index);
+    const before = /[!=]==?\s*$/.exec(head);
+    const after = /^\s*[!=]==?/.test(code.slice(guard.lastIndex, guard.lastIndex + 40));
+    if (!before && !after) continue; // 不参与比较：只是展示文本
+    const left = before ? head.slice(0, before.index).trimEnd() : '';
+    const leftEnd = match.index - head.length + left.length;
+    const marker = MARKERS.findLast((m) => left.endsWith(m.text));
+    const call = marker ? left.slice(0, -marker.text.length) : left;
+    const callEnd = before ? leftEnd - (marker?.text.length ?? 0) : match.index;
+    // 层数按调用末尾判定：它在注入点之前，不受历史裸引号提前收口的影响
+    ranges ??= lexRanges(code);
+    const context = contextAt(code, Math.max(0, callEnd - 1), ranges);
+    if (context.comment) continue;
+    // 只认 `调用 === 模板`；其它写法（!==、模板在左侧、陌生符号）按未知形态处理
+    if (!before || before[0].trimEnd() !== '===' || !KNOWN_CALL.test(call)) {
+      result.unknown.push(code.slice(0, match.index).split('\n').length);
       continue;
     }
-    from = at + PATCH_PLAIN.length;
+    if (context.depth > 0) result.nested = true;
+    if (marker?.depth === context.depth) { result.already++; continue; }
+    // 没有标记就注入；层数不符（裸引号会提前终止字符串）就替换
+    const wanted = escapeForLiteral(PATCH_PLAIN, context.depth);
+    result.out = code.slice(0, callEnd) + wanted + code.slice(leftEnd);
+    guard.lastIndex += wanted.length - (leftEnd - callEnd);
+    ranges = undefined;
+    if (marker) result.healed++; else result.patched++;
   }
-  const already = raw.includes(PATCH_PLAIN) || raw.includes(PATCH_ESCAPED);
-  // 安全网：注入不得改变文件末尾的字符串状态（错误上下文的注入会让 tokenizer 走进字符串）
-  const stateBefore = insideStringLiteral(raw, raw.length);
-  const stateAfter = insideStringLiteral(out, out.length);
-  if (out !== raw && (brokenRepaired ? stateAfter !== false : stateAfter !== stateBefore)) {
-    return { out: raw, patched: false, already, brokenRepaired: false, literal, reverted: true };
-  }
-  return { out, patched, already, brokenRepaired, literal, reverted: false };
+  return result;
 }
+
+// 引号两侧皆认（["']）：上游源码是单引号、打包产物是双引号。前置断言排除 RESERVED_SOURCE_KINDS 之类的同后缀名。
+export const ALREADY_SOURCE_KINDS = /(?<![\w$])SOURCE_KINDS(?:\$\d+)?\s*=\s*new Set\(\[[^\]]*?["']instruction-hint["']/;
+const MENTIONS_SOURCE_KINDS = /(?<![\w$])SOURCE_KINDS(?!\w)/;
 
 /** 补丁 2：往 v2→v3 的白名单补 "instruction-hint"，打通 v2→v3→v4 整条链（详见文件头）。
  *
- * 两种形态都要认，否则会出假警报（unmatched 安全网对着一份打不到的中间产物一直喊）：
+ * 两种形态都要认，否则中间产物会被当成未知形态让构建失败：
  *   1. 上游源码 / tsc 中间产物：单行、单引号 —— `new Set(['user', 'plugin', …])`（tsc 不改写排版）
  *   2. tsdown 打包产物（运行时真正加载的那份）：多行、双引号 —— `new Set(\n\t"user",\n…`
  * 不能改成"跳过 lib/types/**"来消警：`@deepseek-ai/dsh-browser-use` 的 exports 里
@@ -122,12 +178,12 @@ function patchNative(raw) {
 function patchSourceKinds(raw) {
   if (ALREADY_SOURCE_KINDS.test(raw)) return raw;
   // 形态 1：单行、单引号（插回单引号、保持单行）
-  const single = /(SOURCE_KINDS\s*=\s*new Set\(\[\s*)('user',\s*)/;
+  const single = /((?<![\w$])SOURCE_KINDS(?:\$\d+)?\s*=\s*new Set\(\[\s*)('user',\s*)/;
   if (single.test(raw)) {
     return raw.replace(single, (_m, head, anchor) => head + anchor + "'instruction-hint', ");
   }
   // 形态 2：多行、双引号
-  const multi = /(SOURCE_KINDS\s*=\s*new Set\(\[\s*\n(\s*)"user",)/;
+  const multi = /((?<![\w$])SOURCE_KINDS(?:\$\d+)?\s*=\s*new Set\(\[\s*\n(\s*)"user",)/;
   if (!multi.test(raw)) return raw;
   return raw.replace(multi, (_m, head, indent) => head + '\n' + indent + '"instruction-hint",');
 }
@@ -149,12 +205,17 @@ export async function main(argv = process.argv.slice(2)) {
     console.error('用法: node patch-native-code.mjs <target-node_modules>');
     return 2;
   }
+  if (!(await stat(target).catch(() => undefined))?.isDirectory()) {
+    console.error('patch-native-code: 目标目录不存在: ' + target);
+    return 1;
+  }
   let scanned = 0, nativePatched = 0, nativeAlready = 0, healed = 0, skPatched = 0, skAlready = 0;
   const unmatched = [];
+  const writes = [];
   for await (const file of walk(target)) {
     const raw = await readFile(file, 'utf8');
     const hasNative = raw.includes('[native code]');
-    const hasSourceKinds = raw.includes('SOURCE_KINDS') && raw.includes('unclassified message source');
+    const hasSourceKinds = MENTIONS_SOURCE_KINDS.test(raw) && raw.includes('unclassified message source');
     if (!hasNative && !hasSourceKinds) continue;
     scanned++;
     const rel = file.slice(target.length);
@@ -162,26 +223,34 @@ export async function main(argv = process.argv.slice(2)) {
     if (hasNative) {
       const r = patchNative(raw);
       result = r.out;
-      if (r.reverted) { unmatched.push(rel + ' —— 注入会破坏字符串状态，已回滚（请人工核对）'); continue; }
-      if (r.brokenRepaired) { healed++; console.log('healed(native-literal): ' + rel); }
-      if (result !== raw) {
+      for (const line of r.unknown) unmatched.push(rel + ':' + line + ' —— native-code 守卫是未知形态');
+      if (r.healed) { healed++; console.log('healed(native-literal): ' + rel); }
+      if (r.patched || r.healed) {
         nativePatched++;
-        console.log('patched(native): ' + rel + (r.literal ? ' (含字面量内部，已多转义一层)' : ''));
+        console.log('patched(native): ' + rel + (r.nested ? ' (含字面量内部，已按层数转义)' : ''));
       } else if (r.already) nativeAlready++;
-      else unmatched.push(rel + " —— 含 '[native code]'，但既没命中补丁模式、也没有补丁标记");
-    } else {
-      result = patchSourceKinds(result);
-      if (result !== raw) { skPatched++; console.log('patched(source-kinds): ' + rel); }
-      else if (ALREADY_SOURCE_KINDS.test(raw)) skAlready++;
-      else unmatched.push(rel + ' —— 含 SOURCE_KINDS + unclassified message source，但既没命中补丁模式、也没有 instruction-hint');
     }
-    if (result !== raw) await writeFile(file, result, 'utf8');
+    if (hasSourceKinds) {
+      if (ALREADY_SOURCE_KINDS.test(result)) skAlready++;
+      else {
+        const next = patchSourceKinds(result);
+        if (next !== result) { skPatched++; console.log('patched(source-kinds): ' + rel); result = next; }
+        else unmatched.push(rel + ' —— 含 SOURCE_KINDS + unclassified message source，但既没命中补丁模式、也没有 instruction-hint');
+      }
+    }
+    if (result !== raw) writes.push([file, result]);
   }
   console.log('patch-native-code: scanned=' + scanned + ' native(patched=' + nativePatched + ' healed=' + healed + ' already=' + nativeAlready + ') source-kinds(patched=' + skPatched + ' already=' + skAlready + ') unmatched=' + unmatched.length);
-  if (unmatched.length > 0) {
-    console.log('patch-native-code: !! 下列文件带补丁目标特征却未被识别，请人工核对补丁是否仍生效：');
-    for (const line of unmatched) console.log('patch-native-code:   !! ' + line);
+  if (argv.includes('--require-both')) {
+    if (nativePatched + nativeAlready === 0) unmatched.push('missing native constructor guards');
+    if (skPatched + skAlready === 0) unmatched.push('missing v2 migration whitelist');
   }
+  if (unmatched.length > 0) {
+    console.error('patch-native-code: 下列目标无法识别，未写入任何文件：');
+    for (const line of unmatched) console.error('patch-native-code:   !! ' + line);
+    return 1;
+  }
+  for (const [file, content] of writes) await writeFile(file, content, 'utf8');
   if (scanned === 0) console.log('patch-native-code: no targets found (upstream already fixed?)');
   return 0;
 }
