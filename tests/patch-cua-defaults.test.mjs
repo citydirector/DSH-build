@@ -6,15 +6,13 @@
 // 的裂缝，所以三条一起测；锚点缺失必须抛错而不是静默跳过。
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
 
-import { DEFAULT_EDITS, cuaDefaultsApplied, patchCuaDefaults } from '../portable/patch-cua-defaults.mjs'
+import { DEFAULT_EDITS, cuaDefaultsApplied, main, patchCuaDefaults } from '../portable/patch-cua-defaults.mjs'
 import { CUA_CHAINS, carrierPackages } from '../portable/lib/cua-layout.mjs'
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
-const TEMP_ROOT = join(ROOT, '_skadi_temp')
 const BUNDLES = 'packages/util/official-bundles/src/bundles.ts'
 const SPEC = 'packages/util/official-bundles/tests/official-bundles.spec.ts'
 const CUA_BUNDLE = '@deepseek-ai/dsh-cua-bundle'
@@ -38,8 +36,7 @@ const SPEC_SOURCE = `  expect(PROFILE_TEMPLATES).toEqual({
 `
 
 function workspace() {
-  mkdirSync(TEMP_ROOT, { recursive: true })
-  const root = mkdtempSync(join(TEMP_ROOT, 'cua-defaults-'))
+  const root = mkdtempSync(join(tmpdir(), 'cua-defaults-'))
   mkdirSync(join(root, 'packages/experimental/cua-windows'), { recursive: true })
   mkdirSync(join(root, dirname(BUNDLES)), { recursive: true })
   mkdirSync(join(root, dirname(SPEC)), { recursive: true })
@@ -162,8 +159,7 @@ const SETTINGS_SOURCE = 'export const Config = Schema.object({\n  enabled: Schem
 const WEB_APP = 'packages/bundle/web-app'
 
 function builtinWorkspace() {
-  mkdirSync(TEMP_ROOT, { recursive: true })
-  const root = mkdtempSync(join(TEMP_ROOT, 'cua-builtin-'))
+  const root = mkdtempSync(join(tmpdir(), 'cua-builtin-'))
   mkdirSync(join(root, 'packages/computer-use/cua-windows'), { recursive: true })
   for (const rel of [BUNDLES, SETTINGS, `${WEB_APP}/package.json`]) mkdirSync(join(root, dirname(rel)), { recursive: true })
   writeFileSync(join(root, BUNDLES), BUNDLES_SOURCE)
@@ -216,6 +212,21 @@ test('新布局：web-app 不再挂 cua.patch.yml、或 web 模板不带 web-app
     assert.throws(() => patchCuaDefaults(root), /web 模板/u)
   } finally {
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('关闭开关：旧布局跳过源码编辑；内置布局仍然核对', () => {
+  const legacy = workspace()
+  const builtin = builtinWorkspace()
+  try {
+    const env = { DSH_SKIP_CUA_DEFAULTS: '1' }
+    assert.equal(main([legacy], env), 0)
+    assert.equal(readFileSync(join(legacy, BUNDLES), 'utf8'), BUNDLES_SOURCE)
+    writeFileSync(join(builtin, SETTINGS), SETTINGS_SOURCE.replace('default(true)', 'default(false)'))
+    assert.throws(() => main([builtin], env), /不再默认开启/u)
+  } finally {
+    rmSync(legacy, { recursive: true, force: true })
+    rmSync(builtin, { recursive: true, force: true })
   }
 })
 

@@ -1,16 +1,18 @@
-// patch-cua-ui-locate-bridge.mjs --check [--root <upstream-repo-root>]
+// audit-cua-source.mjs —— 构建前只读审计上游 CUA 源码。
 //
-// **只读审计，不改上游任何源码。** 本仓不向上游 CUA 源码注入代码
-// （dispatch 分发面、系统输入队列、`deliveryMode` schema/能力位/guidance、Windows 后台投递，2026-11-14 全部撤回）。
-// 本脚本断言上游 CUA 源码仍是原样（没有残留注入），逐文件报告 pristine / injected：
+// 用法: node portable/audit-cua-source.mjs --check --root <upstream-repo-root>
+//
+// **只读审计，不改上游任何源码。** 本仓不向上游 CUA 源码注入代码（dispatch 分发面、系统输入队列、
+// `deliveryMode` schema/能力位/guidance、Windows 后台投递都不做）。
+// 本脚本断言上游 CUA 源码没有这些注入的文件和标识，逐文件报告 pristine / injected：
 // 干净返回 0；发现残留文件或标识符返回 1 并逐个列出——**不修、不回滚、不猜**，交给构建失败。
 //
-// 为什么保留：helper 在 CI 里由上游自己的步骤在这棵树上编（cua-helper.mjs build / 桌面打包），
-// 审计是「这份二进制来自原样上游源码」的唯一一道闸。cua-helper / npm / portable / desktop 四处在构建前各跑一次。
+// Why：helper 在 CI 里由上游自己的步骤在这棵树上编（cua-helper.mjs build / 桌面打包），
+// 二进制必须来自未被本地注入的上游源码。cua-helper / npm / portable / desktop 在构建前各跑一次。
 //
-// 2026-12 起不再输出 `--digest`（native 整树摘要）：helper 改用上游 cua-helper.json（schemaVersion 1，
-// buildKey = sha256(commit, sdk, rid)），上游格式里没有摘要字段，也没有消费方；源码身份改由「同一提交 +
-// 构建前审计」保证。传 `--digest` 会明确报错，避免旧调用方静默拿不到值。
+// 不提供 `--digest`（native 整树摘要）：helper 使用上游 cua-helper.json（schemaVersion 1，
+// buildKey = sha256(commit, sdk, rid)），其中没有摘要字段，源码身份由「同一提交 + 构建前审计」保证。
+// 传 `--digest` 会明确报错，避免旧调用方静默拿不到值。
 // 兼容：仍接受位置参数（旧调用方），推荐 `--check --root <dir>`。
 //
 // 布局：上游 51a46e154 起 CUA 包在 packages/computer-use/，更早在 packages/experimental/；
@@ -21,7 +23,7 @@ import { join } from 'node:path'
 
 import { resolveCuaGroup } from './lib/cua-layout.mjs'
 
-const LABEL = 'patch-cua-ui-locate-bridge'
+const LABEL = 'audit-cua-source'
 
 /**
  * 某个 CUA 分组目录下要审计的文件。

@@ -11,6 +11,7 @@ import { patchDesktopUpdate, isPatched as updatePatched, EDITS } from '../portab
 import { patchDesktopPortable, DESKTOP_FILES } from '../portable/patch-desktop-portable.mjs'
 import { patchDesktopToolchain, EDITS as TOOLCHAIN_EDITS } from '../portable/patch-desktop-toolchain.mjs'
 import { HELPER_UNPACK_FALLBACK, patchDesktopComputerUse, patchAsarUnpack, patchUbjsFile, patchUbjsLibPath, runtimePackages } from '../portable/patch-desktop-computer-use.mjs'
+import { CUA_CHAINS } from '../portable/lib/cua-layout.mjs'
 import { patchDesktopBrowserUse, RUNTIME_PACKAGES as BROWSER_USE_PACKAGES } from '../portable/patch-desktop-browser-use.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -70,6 +71,21 @@ function patchElectronBuilderEmbed(root) {
     + "    await execute(['exec', 'tsx', 'scripts/smoke-packaged-runtime.ts',\n"
     + "      ...(invocation.unsigned ? ['--unsigned'] : []), ...(invocation.skipNotarization ? ['--skip-notarization'] : [])], targetEnv)\n")
 }
+
+/** 内置布局下上游自带的声明链：desktop-host → dsh → dsh-web-app → 链内各包。 */
+const CARRIER_MANIFEST = 'packages/bundle/web-app/package.json'
+const BUILTIN_RUNTIME = CUA_CHAINS['packages/computer-use'].runtime
+function writeCarrierManifest(root) {
+  const path = join(root, CARRIER_MANIFEST)
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, JSON.stringify({
+    name: '@deepseek-ai/dsh-web-app',
+    dependencies: Object.fromEntries(BUILTIN_RUNTIME.slice(1).map((name) => [name, 'workspace:*'])),
+    optionalDependencies: { [BUILTIN_RUNTIME[0]]: 'workspace:*' },
+  }))
+}
+const BUILTIN_DSH_DEPS = { '@deepseek-ai/dsh-web-app': 'workspace:*' }
+const BUILTIN_HOST_DEPS = { '@deepseek-ai/dsh': 'workspace:*' }
 
 const tests = []
 function test(name, fn) { tests.push([name, fn]) }
@@ -226,7 +242,8 @@ test('computer-use 补丁：声明注册表 + 提供方 + 平台原生包、幂�
     writeFileSync(join(root, 'apps/desktop/scripts/electron-builder-config.mjs'),
       "  const unpack = ['**/*.{node,dylib,dll,so,exe}', '**/*.so.*', '**/spawn-helper', '**/@vscode/ripgrep-*/bin/rg',\n"
       + "    `**/node_modules/@deepseek-ai/libreoffice-kit-${resolvedPlatform}-${resolvedArch}/**/*`]\n")
-    write('packages/dsh/package.json', { name: '@deepseek-ai/dsh', dependencies: { '@deepseek-ai/dsh-mcp-client': '0.0.0' } })
+    writeCarrierManifest(root)
+    write('packages/dsh/package.json', { name: '@deepseek-ai/dsh', dependencies: { '@deepseek-ai/dsh-mcp-client': '0.0.0', ...BUILTIN_DSH_DEPS } })
     write('apps/desktop/package.json', { name: '@deepseek-ai/dsh-desktop', dependencies: {} })
     mkdirSync(join(root, 'node_modules/.pnpm/@ubjs+node@0.31.0-3/node_modules/@ubjs/node/typescript/dist'), { recursive: true })
     writeFileSync(join(root, 'node_modules/.pnpm/@ubjs+node@0.31.0-3/node_modules/@ubjs/node/typescript/dist/resolve-lib.js'),
@@ -236,7 +253,7 @@ test('computer-use 补丁：声明注册表 + 提供方 + 平台原生包、幂�
     write('apps/desktop-host/package.json', {
       name: '@deepseek-ai/dsh-desktop',
       version: '0.0.0',
-      dependencies: { '@deepseek-ai/dsh-app-boot': 'workspace:*' },
+      dependencies: { '@deepseek-ai/dsh-app-boot': 'workspace:*', ...BUILTIN_HOST_DEPS },
     })
     const provider = 'packages/experimental/computer-use-cua-driver-native'
     write(`${provider}/package.json`, { name: '@deepseek-ai/dsh-experimental-computer-use-cua-driver-native', version: '0.0.0' })
@@ -267,7 +284,8 @@ test('computer-use 补丁：声明注册表 + 提供方 + 平台原生包、幂�
     const RUNTIME_PACKAGES = runtimePackages(root)
     try {
       assert.equal(RUNTIME_PACKAGES.includes('@deepseek-ai/dsh-cua-bundle'), bundled, `${group}：bundle 只在旧布局里声明`)
-      assert.ok(RUNTIME_PACKAGES.includes('@deepseek-ai/dsh-cua-windows'), `${group}：Windows 提供方必须声明`)
+      assert.equal(RUNTIME_PACKAGES.includes('@deepseek-ai/dsh-cua-windows'), bundled, `${group}：链内各包只在旧布局里由本仓声明`)
+      assert.ok(RUNTIME_PACKAGES.includes('@deepseek-ai/dsh-experimental-computer-use-cua-driver-native'), '旧提供方两种布局都声明')
       const first = patchDesktopComputerUse(root)
       assert.deepEqual([...first.added['apps/desktop-host/package.json']].sort(), [...RUNTIME_PACKAGES, sdkNative, ubjsNative].sort())
       assert.deepEqual([...first.added['packages/dsh/package.json']].sort(), [...RUNTIME_PACKAGES, sdkNative, ubjsNative].sort(),
@@ -298,6 +316,45 @@ test('computer-use 补丁：声明注册表 + 提供方 + 平台原生包、幂�
   } finally { rmSync(missing, { recursive: true, force: true }) }
 })
 
+test('computer-use 补丁：内置布局的上游声明链断开时报错，且不写任何清单', () => {
+  const breakages = {
+    'apps/desktop-host/package.json': /desktop-host\/package\.json 的 .* 里没有 @deepseek-ai\/dsh，/u,
+    'packages/dsh/package.json': /里没有 @deepseek-ai\/dsh-web-app/u,
+    [CARRIER_MANIFEST]: /dsh-cua-windows/u,
+  }
+  for (const [broken, expected] of Object.entries(breakages)) {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-desktop-cua-chain-'))
+    const write = (rel, value) => {
+      const path = join(root, rel)
+      mkdirSync(dirname(path), { recursive: true })
+      writeFileSync(path, JSON.stringify(value, null, 2) + '\n')
+    }
+    try {
+      mkdirSync(join(root, 'packages/computer-use/cua-windows'), { recursive: true })
+      writeCarrierManifest(root)
+      write('packages/dsh/package.json', { name: '@deepseek-ai/dsh', dependencies: BUILTIN_DSH_DEPS })
+      write('apps/desktop/package.json', { name: '@deepseek-ai/dsh-desktop', dependencies: {} })
+      write('apps/desktop-host/package.json', { name: '@deepseek-ai/dsh-desktop-host', dependencies: BUILTIN_HOST_DEPS })
+      const provider = 'packages/experimental/computer-use-cua-driver-native'
+      write(`${provider}/package.json`, { name: '@deepseek-ai/dsh-experimental-computer-use-cua-driver-native' })
+      write(`${provider}/node_modules/@trycua/cua-driver/package.json`, {
+        name: '@trycua/cua-driver', version: '0.28.0',
+        optionalDependencies: { [`@trycua/cua-driver-${process.platform}-${process.arch}`]: '0.28.0' },
+      })
+      write(`${provider}/node_modules/@trycua/cua-driver/node_modules/@ubjs/node/package.json`, {
+        name: '@ubjs/node', version: '0.31.0-3',
+        optionalDependencies: { [`@ubjs/node-${process.platform}-${process.arch}`]: '0.31.0-3' },
+      })
+      const manifest = JSON.parse(readFileSync(join(root, broken), 'utf8'))
+      write(broken, { ...manifest, dependencies: {}, optionalDependencies: {} })
+      const listed = ['apps/desktop-host/package.json', 'apps/desktop/package.json', 'packages/dsh/package.json']
+      const before = listed.map((rel) => readFileSync(join(root, rel), 'utf8'))
+      assert.throws(() => patchDesktopComputerUse(root), expected)
+      assert.deepEqual(listed.map((rel) => readFileSync(join(root, rel), 'utf8')), before)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  }
+})
+
 test('computer-use 补丁：pnpm isolated 布局（包与依赖并排 + 链接）也能找齐', () => {
   const HOST = {
     win32: { x64: 'win32-x64-msvc', arm64: 'win32-arm64-msvc' },
@@ -319,7 +376,8 @@ test('computer-use 补丁：pnpm isolated 布局（包与依赖并排 + 链接�
     writeFileSync(join(root, 'apps/desktop/scripts/electron-builder-config.mjs'),
       "  const unpack = ['**/*.{node,dylib,dll,so,exe}', '**/*.so.*', '**/spawn-helper', '**/@vscode/ripgrep-*/bin/rg',\n"
       + "    `**/node_modules/@deepseek-ai/libreoffice-kit-${resolvedPlatform}-${resolvedArch}/**/*`]\n")
-    write('packages/dsh/package.json', { name: '@deepseek-ai/dsh', dependencies: { '@deepseek-ai/dsh-mcp-client': '0.0.0' } })
+    writeCarrierManifest(root)
+    write('packages/dsh/package.json', { name: '@deepseek-ai/dsh', dependencies: { '@deepseek-ai/dsh-mcp-client': '0.0.0', ...BUILTIN_DSH_DEPS } })
     write('apps/desktop/package.json', { name: '@deepseek-ai/dsh-desktop', dependencies: {} })
     mkdirSync(join(root, 'node_modules/.pnpm/@ubjs+node@0.31.0-3/node_modules/@ubjs/node/typescript/dist'), { recursive: true })
     writeFileSync(join(root, 'node_modules/.pnpm/@ubjs+node@0.31.0-3/node_modules/@ubjs/node/typescript/dist/resolve-lib.js'),
@@ -328,7 +386,7 @@ test('computer-use 补丁：pnpm isolated 布局（包与依赖并排 + 链接�
       + "    return binaryPath;\n")
     write('apps/desktop-host/package.json', {
       name: '@deepseek-ai/dsh-desktop',
-      dependencies: { '@deepseek-ai/dsh-app-boot': 'workspace:*' },
+      dependencies: { '@deepseek-ai/dsh-app-boot': 'workspace:*', ...BUILTIN_HOST_DEPS },
     })
     const provider = 'packages/experimental/computer-use-cua-driver-native'
     write(`${provider}/package.json`, { name: '@deepseek-ai/dsh-experimental-computer-use-cua-driver-native', version: '0.0.0' })
@@ -439,14 +497,15 @@ test('computer-use 补丁：CLI 端到端跑得通（曾经函数改了、CLI �
   }
   try {
     mkdirSync(join(root, 'packages/computer-use/cua-windows'), { recursive: true })
-    write('packages/dsh/package.json', { name: '@deepseek-ai/dsh', dependencies: { '@deepseek-ai/dsh-mcp-client': '0.0.0' } })
+    writeCarrierManifest(root)
+    write('packages/dsh/package.json', { name: '@deepseek-ai/dsh', dependencies: { '@deepseek-ai/dsh-mcp-client': '0.0.0', ...BUILTIN_DSH_DEPS } })
     write('apps/desktop/package.json', { name: '@deepseek-ai/dsh-desktop', dependencies: {} })
     mkdirSync(join(root, 'node_modules/.pnpm/@ubjs+node@0.31.0-3/node_modules/@ubjs/node/typescript/dist'), { recursive: true })
     writeFileSync(join(root, 'node_modules/.pnpm/@ubjs+node@0.31.0-3/node_modules/@ubjs/node/typescript/dist/resolve-lib.js'),
       "    const binaryPath = (0, node_path_1.join)((0, node_path_1.dirname)(pkgJsonPath), libFileName(crateName, process.platform));\n"
       + "    if (!(0, node_fs_1.existsSync)(binaryPath)) {\n        throw new Error('malformed')\n    }\n"
       + "    return binaryPath;\n")
-    write('apps/desktop-host/package.json', { name: '@deepseek-ai/dsh-desktop-host', dependencies: {} })
+    write('apps/desktop-host/package.json', { name: '@deepseek-ai/dsh-desktop-host', dependencies: BUILTIN_HOST_DEPS })
     const provider = 'packages/experimental/computer-use-cua-driver-native'
     write(`${provider}/package.json`, { name: '@deepseek-ai/dsh-experimental-computer-use-cua-driver-native', version: '0.0.0' })
     write(`${provider}/node_modules/@trycua/cua-driver/package.json`, {

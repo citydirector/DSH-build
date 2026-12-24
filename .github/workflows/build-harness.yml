@@ -137,7 +137,7 @@ jobs:
         run: node _build_repo/ci/align-node.mjs --assert
       # 只读审计：上游 CUA 源码没有本地注入残留，helper 才是「原样上游源码」编出来的。
       - name: Audit upstream CUA source
-        run: node _build_repo/portable/patch-cua-ui-locate-bridge.mjs --check --root .
+        run: node _build_repo/portable/audit-cua-source.mjs --check --root .
       - name: Build the win-x64 helper with upstream's packaging steps
         run: node _build_repo/portable/cua-helper.mjs build --root . --commit ${{ needs.check.outputs.sha }}
       - uses: actions/upload-artifact@v7
@@ -199,7 +199,7 @@ jobs:
       - name: Apply CUA default bundle
         run: node _build_repo/portable/patch-cua-defaults.mjs .
       - name: Audit upstream CUA source
-        run: node _build_repo/portable/patch-cua-ui-locate-bridge.mjs --check --root .
+        run: node _build_repo/portable/audit-cua-source.mjs --check --root .
       # 上游 release-publish.yml「Stage Windows CUA helper」的语义：解到原本不存在的 native/bin/win-x64，
       # 再按 cua-helper.json 核对整树与提交。
       - name: Stage the Windows helper into the upstream tree
@@ -284,7 +284,7 @@ jobs:
       - name: Apply CUA default bundle
         run: node _build_repo/portable/patch-cua-defaults.mjs .
       - name: Audit upstream CUA source
-        run: node _build_repo/portable/patch-cua-ui-locate-bridge.mjs --check --root .
+        run: node _build_repo/portable/audit-cua-source.mjs --check --root .
       - name: Stage the Windows helper into the upstream tree
         run: node _build_repo/portable/cua-helper.mjs stage --from cua-helper --root . --commit ${{ needs.check.outputs.sha }}
       # CUA 动画器（上游 cua-animations）是 net48 + C# 14 的 .NET 项目：assemble-runtime 用上游 buildCuaAnimator

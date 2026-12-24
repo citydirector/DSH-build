@@ -22,9 +22,10 @@
 // 新布局（上游 51a46e154 起，packages/computer-use）：bundle 已退役，Computer Use 内置在 dsh-web-app 的
 // cua.patch.yml 里，ui-cua 的 enabled 默认 true —— 上游默认就是完整开启，这里不改源码，只用
 // assertBuiltinCuaDefaults 核对这一点仍成立；不成立就抛错，而不是悄悄发出一个默认关闭或缺行的包。
-// 布局由 lib/cua-layout.mjs 判定，两种都认（main 的 pin 仍是旧布局）。
+// 布局由 lib/cua-layout.mjs 判定，两种都认（main 的 pin 4b399c3 是旧布局）。
 //
-// 关闭开关：构建时 export DSH_SKIP_CUA_DEFAULTS=1（只用于对照旧发行行为；CI 不设）。
+// 关闭开关：构建时 export DSH_SKIP_CUA_DEFAULTS=1（只跳过旧布局的源码编辑，用于对照旧发行行为；
+// 内置布局只做核对，不受此开关影响；CI 不设）。
 import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -60,32 +61,36 @@ export const DEFAULT_EDITS = [
 /**
  * 应用默认启用补丁。
  * @param {string} root - 上游构建树根目录。
- * @param {{edits?: typeof DEFAULT_EDITS}} [options]
- * @returns {{applied: string[]}}
+ * @returns {{applied: string[], builtin?: string[]}} builtin 是内置布局下核对过的包名。
  */
-export function patchCuaDefaults(root, options = {}) {
+export function patchCuaDefaults(root) {
   if (cuaChain(root).bundle === null) return { applied: [], builtin: assertBuiltinCuaDefaults(root) }
-  const edits = options.edits ?? DEFAULT_EDITS
-  return applyEditsToFiles(root, edits, 'patch-cua-defaults')
+  return applyEditsToFiles(root, DEFAULT_EDITS, 'patch-cua-defaults')
 }
 
 /** 是否已全部应用（新布局：上游内置默认完整开启即为已应用，不成立时抛错）。 */
-export function cuaDefaultsApplied(root, edits = DEFAULT_EDITS) {
+export function cuaDefaultsApplied(root) {
   if (cuaChain(root).bundle === null) return assertBuiltinCuaDefaults(root).length > 0
-  return editsApplied(root, edits)
+  return editsApplied(root, DEFAULT_EDITS)
 }
 
-function main(argv) {
+/**
+ * 命令行入口。
+ * @param {string[]} argv - 不含 node 与脚本路径。
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {number} 退出码。
+ */
+export function main(argv, env = process.env) {
   const check = argv.includes('--check')
   const root = argv.find((token) => !token.startsWith('--'))
   if (root === undefined) throw new Error('用法: node patch-cua-defaults.mjs [--check] <upstream-root>')
-  if (process.env.DSH_SKIP_CUA_DEFAULTS === '1' && !check) {
-    console.log('patch-cua-defaults: DSH_SKIP_CUA_DEFAULTS=1，跳过默认启用补丁')
-    return 0
-  }
   if (cuaChain(root).bundle === null) {
     const packages = assertBuiltinCuaDefaults(root)
     console.log(`patch-cua-defaults: 内置 Computer Use 由上游默认完整开启，无需改源码（已核对 ${packages.length} 个包：${packages.join(', ')}）`)
+    return 0
+  }
+  if (env.DSH_SKIP_CUA_DEFAULTS === '1' && !check) {
+    console.log('patch-cua-defaults: DSH_SKIP_CUA_DEFAULTS=1，跳过默认启用补丁')
     return 0
   }
   if (check) {

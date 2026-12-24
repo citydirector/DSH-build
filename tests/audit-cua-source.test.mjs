@@ -1,12 +1,13 @@
 /**
- * `portable/patch-cua-ui-locate-bridge.mjs` 的测试。
- *
- * 这个脚本**不改上游源码**（本地注入已全部撤销），只审计上游 CUA 源码是否仍是 pin 的原始形状（`--check`）。
- * 2026-12 起 helper 改用上游 cua-helper.json，`--digest`（native 整树摘要）已移除，传它必须明确报错。
- *
- * 所以测试覆盖的是审计本身，而不是「补丁打没打进去」：
- *   - 真实固定上游上必须干净——**不是喂自造假源码**。`UI_LOCATE_UPSTREAM` 指向的 checkout
- *     不存在时跳过并在输出里说明原因（不假绿）；CI 用 `UI_LOCATE_UPSTREAM=${{ github.workspace }}`。
+ * `portable/audit-cua-source.mjs` 的测试。
+*
+ * 这个脚本**不改上游源码**，只审计上游 CUA 源码里没有本地注入的文件和标识（`--check`）。
+ * 脚本不提供 `--digest`（native 整树摘要），传它必须明确报错。
+*
+ * 覆盖：
+ *   - 最小替身树（不依赖上游，总是运行）：两种布局的干净 / 污染 / 缺文件 / 认不出布局。
+ *   - 真实固定上游上必须干净。`UI_LOCATE_UPSTREAM` 指向的 checkout 不存在时跳过并在输出里说明原因
+ *     （不假绿）；CI 用 `UI_LOCATE_UPSTREAM=${{ github.workspace }}`。
  *   - 四类污染都要被指出来：多余文件、注入标识、文件缺失。
  *   - CLI 退出码：干净 0、污染 1；`--digest` 明确报错。
  *   - 布局：上游 51a46e154 起 CUA 在 packages/computer-use/，更早在 packages/experimental/；两种都要认，
@@ -16,16 +17,17 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { resolveCuaGroup } from '../portable/lib/cua-layout.mjs'
-import { checkUpstream } from '../portable/patch-cua-ui-locate-bridge.mjs'
+import { checkUpstream } from '../portable/audit-cua-source.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = dirname(HERE)
-const CLI = join(REPO, 'portable', 'patch-cua-ui-locate-bridge.mjs')
-const UPSTREAM = process.env.UI_LOCATE_UPSTREAM ?? 'D:\\DSHWorkspace\\ui-locate\\_skadi_temp\\computer-use-audit\\upstream'
+const CLI = join(REPO, 'portable', 'audit-cua-source.mjs')
+const UPSTREAM = process.env.UI_LOCATE_UPSTREAM ?? process.env.DSH_DESKTOP_SOURCE ?? join(REPO, 'upstream', 'deepseek-harness')
 
 const GROUP = (() => {
   try {
@@ -45,8 +47,7 @@ const missingUpstream = `上游 checkout 不在：${UPSTREAM}（设 UI_LOCATE_UP
  * 全树没必要（上游几万文件），而脚本也只读这些。
  */
 function mirror(t, group = GROUP) {
-  mkdirSync(join(REPO, '_skadi_temp'), { recursive: true })
-  const root = mkdtempSync(join(REPO, '_skadi_temp', 'cua-bridge-'))
+  const root = mkdtempSync(join(tmpdir(), 'cua-audit-'))
   mkdirSync(join(root, ...group.split('/')), { recursive: true })
   cpSync(join(UPSTREAM, CUA), join(root, group, 'cua'), { recursive: true })
   cpSync(join(UPSTREAM, WINDOWS, 'native'), join(root, group, 'cua-windows', 'native'), { recursive: true })
@@ -65,6 +66,53 @@ const spawnBlocked = (() => {
   const probe = cli('--help')
   return probe.error?.code === 'EPERM'
 })()
+
+// ---- 最小替身树：只含审计会读的文件，不需要上游 checkout ----
+
+const AUDITED = [
+  'cua/src/index.ts', 'cua/src/protocol.ts', 'cua/src/types.ts', 'cua/src/guidance.ts',
+  'cua-windows/src/index.ts', 'cua-windows/src/guidance.ts',
+  'cua-windows/native/entry/Input.cs', 'cua-windows/native/entry/DesktopExecutor.cs',
+]
+
+function stub(t, group) {
+  const root = mkdtempSync(join(tmpdir(), 'cua-audit-stub-'))
+  for (const rel of AUDITED) {
+    const path = join(root, group, rel)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, '// pristine\n')
+  }
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  return root
+}
+
+for (const group of ['packages/computer-use', 'packages/experimental']) {
+  test(`替身树（${group}）：干净通过；注入标识、多余文件、缺文件逐个指出；只读`, (t) => {
+    const root = stub(t, group)
+    const clean = checkUpstream(root)
+    assert.equal(clean.group, group)
+    assert.deepEqual(clean.problems, [])
+    assert.equal(clean.report.length, AUDITED.length)
+    assert.deepEqual(checkUpstream(root), clean)
+
+    writeFileSync(join(root, group, 'cua/src/protocol.ts'), '// deliveryMode\n')
+    writeFileSync(join(root, group, 'cua/src/system-input-queue.ts'), '')
+    rmSync(join(root, group, 'cua-windows/native/entry/Input.cs'))
+    const { problems } = checkUpstream(root)
+    assert.equal(problems.length, 3, problems.join('\n'))
+    assert.match(problems.join('\n'), /system-input-queue\.ts: 文件存在/u)
+    assert.match(problems.join('\n'), /protocol\.ts: 含本地注入标识 deliveryMode/u)
+    assert.match(problems.join('\n'), /Input\.cs: 文件缺失/u)
+    assert.equal(readFileSync(join(root, group, 'cua/src/protocol.ts'), 'utf8'), '// deliveryMode\n')
+  })
+}
+
+test('替身树：认不出布局算污染，不算干净', (t) => {
+  const root = stub(t, 'packages/elsewhere')
+  const result = checkUpstream(root)
+  assert.equal(result.group, undefined)
+  assert.equal(result.problems.length, 1)
+})
 
 test('真实固定上游：--check 干净，8 个文件全 pristine', { skip: haveUpstream ? false : missingUpstream }, () => {
   const { group, report, problems } = checkUpstream(UPSTREAM)

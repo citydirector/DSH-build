@@ -2,15 +2,15 @@
 //
 // 让 Computer Use 在桌面端可用。做三件事，幂等：
 //
-//   1. 声明依赖：把 Computer Use 链的包（按上游布局取自 lib/cua-layout.mjs 的 CUA_CHAINS：旧布局是
-//      注册表 + dsh-cua-bundle + dsh-cua + dsh-cua-windows；新布局 bundle 已退役，是内置运行时组挂载的
-//      注册表、dsh-cua、dsh-cua-windows、frame-forwarding、app-cast、cua-animations）、以及旧的原生提供方
-//      （@deepseek-ai/dsh-experimental-computer-use-cua-driver-native）和 SDK / ubjs 的平台原生包
-//      写进三份清单 —— apps/desktop-host（产出运行时树 dsh/）、apps/desktop（asar 根）、
-//      @deepseek-ai/dsh 本体（加载器按它的 dependencies ∪ peerDependencies 决定哪些包能被
-//      profile 的插件行解析，缺一不可）。版本取自构建树里已安装的清单，上游升级自动跟随。
-//      旧提供方保留声明只为「用户自定义 profile 仍引用它时不会突然缺包」；默认运行链已改挂
-//      新链（见 patch-cua-defaults.mjs），不再指向旧 provider。
+//   1. 声明依赖：把旧的原生提供方（@deepseek-ai/dsh-experimental-computer-use-cua-driver-native）和
+//      SDK / ubjs 的平台原生包写进三份清单 —— apps/desktop-host（产出运行时树 dsh/）、apps/desktop
+//      （asar 根）、@deepseek-ai/dsh 本体（加载器从它出发沿依赖图决定哪些包能被 profile 的插件行解析）。
+//      版本取自构建树里已安装的清单，上游升级自动跟随。旧提供方保留声明，使引用它的自定义 profile
+//      不缺包。
+//      Computer Use 链本身（lib/cua-layout.mjs 的 CUA_CHAINS）按布局处理：
+//      - 旧布局（packages/experimental）：上游默认不带这条链，一并写进三份清单；
+//      - 内置布局（packages/computer-use）：上游沿 desktop-host → dsh → dsh-web-app → 链内各包已经声明，
+//        不重复写，只核对这条声明链（assertUpstreamChain），断开即构建失败。
 //   2. 解包：给 electron-builder 的 asarUnpack 补上 @trycua/** 与 @ubjs/**。
 //      helper 的 native/bin 由上游自己整树解出（dsh-cua-windows / dsh-cua-macos / dsh-cua-animations
 //      各一条，da0d984 之前已有 cua-windows 那条）；我们只在上游那条 cua-windows 模式消失时才补回
@@ -23,7 +23,7 @@ import { existsSync, readFileSync, readdirSync, realpathSync, writeFileSync } fr
 
 import { basename, dirname, join, relative } from 'node:path'
 import { applyEditsToText } from './lib/apply-edits.mjs'
-import { cuaChain } from './lib/cua-layout.mjs'
+import { BUILTIN_DEFAULT_SOURCES, cuaChain } from './lib/cua-layout.mjs'
 
 /** 依赖要声明进的三份清单（见文件头第 1 条）。 */
 const MANIFESTS = [
@@ -51,9 +51,33 @@ const PLATFORM_SUFFIX = `${process.platform}-${process.arch}`
 /** 旧原生提供方：保留声明，避免自定义 profile 引用它时缺包。 */
 export const LEGACY_PROVIDER_PACKAGE = '@deepseek-ai/dsh-experimental-computer-use-cua-driver-native'
 
-/** 必须出现在产物里的插件包：本布局的 Computer Use 链（注册表在前）+ 旧原生提供方。 */
+/** 本仓要补声明的插件包：旧原生提供方；旧布局再加 Computer Use 链（注册表在前）。 */
 export function runtimePackages(root) {
-  return [...cuaChain(root).runtime, LEGACY_PROVIDER_PACKAGE]
+  const chain = cuaChain(root)
+  return chain.bundle === null ? [LEGACY_PROVIDER_PACKAGE] : [...chain.runtime, LEGACY_PROVIDER_PACKAGE]
+}
+
+/**
+ * 内置布局：核对上游自己把整条链带进桌面运行时。旧布局不核对（链由本脚本声明）。
+ * @param {string} root - upstream 仓库根目录。
+ * @param {string} dshPackage - `@deepseek-ai/dsh` 清单的相对路径。
+ */
+function assertUpstreamChain(root, dshPackage) {
+  const chain = cuaChain(root)
+  if (chain.bundle !== null) return
+  const links = [
+    ['apps/desktop-host/package.json', ['@deepseek-ai/dsh']],
+    [dshPackage, [chain.carrier.name]],
+    [BUILTIN_DEFAULT_SOURCES.carrierManifest, chain.runtime],
+  ]
+  for (const [manifestRel, names] of links) {
+    const manifest = JSON.parse(readFileSync(join(root, manifestRel), 'utf8'))
+    const declared = { ...manifest.optionalDependencies, ...manifest.dependencies }
+    const missing = names.filter((name) => !Object.hasOwn(declared, name))
+    if (missing.length > 0) {
+      throw new Error(`patch-desktop-computer-use: ${manifestRel} 的 dependencies / optionalDependencies 里没有 ${missing.join(', ')}，内置 Computer Use 链不再随上游进桌面运行时`)
+    }
+  }
 }
 
 /** 在 workspace 里按包名找它的 package.json（返回相对 repo 根的斜杠路径）。 */
@@ -151,7 +175,7 @@ function platformNatives(startDir, name, seen) {
   return { dir: found.dir, version: found.manifest.version, natives: picked }
 }
 
-/** 把两个插件包与它们的平台原生包写进三份清单（幂等）。
+/** 把 runtimePackages 与平台原生包写进三份清单（幂等）。
  *  @param {string} root - upstream 仓库根目录。
  *  @returns {{ added: Record<string, string[]>, unpacked: {changed: boolean}, libPath: {patched: string[]} }} */
 export function patchDesktopComputerUse(root) {
@@ -199,6 +223,7 @@ export function patchDesktopComputerUse(root) {
   if (dshPackage === undefined) {
     throw new Error('patch-desktop-computer-use: workspace 里找不到 @deepseek-ai/dsh 的 package.json，插件行会解析不到')
   }
+  assertUpstreamChain(root, dshPackage)
 
   const added = {}
   for (const manifestRel of [...MANIFESTS, dshPackage]) {
