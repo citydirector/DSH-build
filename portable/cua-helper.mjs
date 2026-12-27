@@ -9,6 +9,9 @@
 //     buildKey = sha256("<commit>\n<sdk>\nwin-x64")）→ 压 zip 并检查根条目。
 //     上游后来加了 Windows 签名：签名专用步骤带 `if: inputs.sign`，buildKey 改由「Record Windows CUA
 //     helper build inputs」算好写进 step output，「Add helper metadata」经 env 读 CUA_BUILD_KEY / SIGNED。
+//     a27af8b 起「Record…」「Add helper metadata」「Archive publish output」还经 env 读
+//     `INCLUDE_APP_CAST: ${{ inputs.sign }}`：不签名时它是字符串 'false'，buildKey 第三段仍是 win-x64，
+//     metadata 与 zip 也不要求 app-cast 文件。
 //   - 暂存：release-publish.yml 的「Stage Windows CUA helper」—— 解到一个**原本不存在**的
 //     <CUA 分组>/cua-windows/native/bin/win-x64，再确认 exe 在。分组目录见 lib/cua-layout.mjs
 //     （51a46e154 起是 packages/computer-use，更早是 packages/experimental）。
@@ -138,16 +141,22 @@ export function extractRunSteps(text) {
 const SIGNING_ONLY = /^inputs\.sign(?:\s*&&.*)?$/u
 /** `steps.<id>.outputs.<key> == ''`：引用的步骤被跳过时没有输出，恒为真。 */
 const OUTPUT_EMPTY = /^steps\.([\w-]+)\.outputs\.([\w-]+) == ''$/u
-/** env 里我们能照样提供的三种表达式。 */
+/** env 里我们能照样提供的表达式。 */
 const ENV_GITHUB_SHA = /^\$\{\{ github\.sha \}\}$/u
 const ENV_STEP_OUTPUT = /^\$\{\{ steps\.([\w-]+)\.outputs\.([\w-]+) \}\}$/u
 const ENV_STEP_SUCCEEDED = /^\$\{\{ steps\.([\w-]+)\.outcome == 'success' \}\}$/u
+/**
+ * `${{ inputs.sign }}`：workflow_call 的布尔输入。本执行器只走不签名（sign = false），
+ * GitHub 把布尔值写进 env 是字符串 'false'（上游脚本用 `-eq 'true'` 判定，不会走进签名分支）。
+ */
+const ENV_UNSIGNED_INPUT = /^\$\{\{ inputs\.sign \}\}$/u
 
 /**
  * 按「不签名」的走法规划要执行的步骤（名字与顺序必须等于 UPSTREAM_STEP_SETS 之一）。
  *
  * 每步的 env 先解析成绑定：`commit`（GITHUB_SHA）、`output`（前面某个已执行步骤写进 GITHUB_OUTPUT 的值）、
- * `literal`（被跳过步骤的 outcome == 'success'，恒为 'false'；已执行步骤失败会中止构建，所以恒为 'true'）。
+ * `literal`（`inputs.sign` 恒为无签名的 'false'；被跳过步骤的 outcome == 'success' 恒为 'false'；
+ * 已执行步骤失败会中止构建，所以恒为 'true'）。
  * 其余表达式、看不懂的 if、run 里的 `${{ }}`、以及我们不模拟的 working-directory / shell /
  * continue-on-error / timeout-minutes，一律报错。
  * @param {string} text - 上游 workflow 全文。
@@ -181,6 +190,7 @@ export function upstreamBuildSteps(text) {
       const output = ENV_STEP_OUTPUT.exec(value)
       const outcome = ENV_STEP_SUCCEEDED.exec(value)
       if (ENV_GITHUB_SHA.test(value)) bindings[name] = { kind: 'commit' }
+      else if (ENV_UNSIGNED_INPUT.test(value)) bindings[name] = { kind: 'literal', value: 'false' }
       else if (output !== null && executed.has(output[1])) bindings[name] = { kind: 'output', step: output[1], key: output[2] }
       else if (outcome !== null && (executed.has(outcome[1]) || skipped.has(outcome[1]))) bindings[name] = { kind: 'literal', value: String(executed.has(outcome[1])) }
       else throw new Error(`cua-helper: 上游步骤「${step.name}」需要环境变量 ${name}=${value}，我们无法照样提供`)
