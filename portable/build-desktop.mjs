@@ -156,6 +156,7 @@ function main() {
   run('patch', process.execPath, [join(HERE, 'patch-desktop-update.mjs'), SOURCE])
   run('patch', process.execPath, [join(HERE, 'patch-desktop-portable.mjs'), SOURCE])
   run('patch', process.execPath, [join(HERE, 'patch-desktop-welcome-retry.mjs'), SOURCE])
+  run('patch', process.execPath, [join(HERE, 'patch-recovery-card.mjs'), SOURCE])
   run('patch', process.execPath, [join(HERE, 'patch-desktop-toolchain.mjs'), SOURCE])
   run('patch', process.execPath, [join(HERE, 'patch-desktop-runtime-patch.mjs'), SOURCE])
   run('patch', process.execPath, [join(HERE, 'patch-desktop-computer-use.mjs'), SOURCE])
