@@ -63,6 +63,7 @@ Upstream ships installers, writes to the user profile, and has a few problems th
 | Gemini rejects tool declarations | Remove non-string enums from the final Gemini request only. Other models, stored declarations and examples retain their original constraints. | 🟢🔵 | `patch-tool-schema.mjs` (built) |
 | Session write lock stops excluding | The Windows named semaphore hashes the **reparse-resolved** path, so a DSH_HOME reached through a junction, subst drive, or link still locks | 🟢🔵 | `patch-session-lock.mjs` (built) |
 | Long session recovery | Pack nested tool fields as records are decoded. Reuse a single expanded argument during validation. Coalesce reads of the same revision and queue large files. Keep the full on-disk history. | 🟢🔵 | `patch-ptc-history.mjs` (built) |
+| Desktop startup fails on a reset connection | Retry the initial read of the welcome state once if the same Host is still ready and the response body was interrupted by `ECONNRESET`. | 🔵 | `patch-desktop-welcome-retry.mjs` (source) |
 | Every desktop sandbox command exits `0xC0000142` | Electron is a GUI-subsystem image, so the ACL sandbox runner has no console and the restricted child dies in DLL init; the runner now calls `AllocConsole` first | 🔵 | `patch-windows-acl-runner-console.mjs` (source) |
 
 ### 5. Build plumbing (invisible, but required)

@@ -63,6 +63,7 @@
 | Gemini 拒绝工具声明 | 仅在发给 Gemini 的请求副本中移除非字符串枚举。其他模型、已存工具声明和示例保留原始约束 | 🟢🔵 | `patch-tool-schema.mjs`（产物） |
 | 会话写锁失效 | Windows 命名信号量改为对**解析符号链接后的真实路径**取哈希；经 junction / subst / 链接的 DSH_HOME 也能互斥 | 🟢🔵 | `patch-session-lock.mjs`（产物） |
 | 长会话恢复 | 逐条解码并压缩嵌套工具字段，校验时只复用最近一份展开的参数。同一版本合并读取，大文件排队，磁盘历史保持完整。 | 🟢🔵 | `patch-ptc-history.mjs`（产物） |
+| 启动时读取欢迎页状态遭遇连接重置 | 首次读取响应正文时遇到 `ECONNRESET`，若原宿主仍然就绪，自动重试一次。 | 🔵 | `patch-desktop-welcome-retry.mjs`（源码） |
 | 桌面端沙箱命令一律 `0xC0000142` | Electron 是 GUI 子系统，ACL 沙箱 runner 没有控制台，受限子进程在 DLL 初始化时就退出；现在 runner 会先 `AllocConsole` | 🔵 | `patch-windows-acl-runner-console.mjs`（源码） |
 
 ### 5. 构建适配（用户看不到，但缺了就装不上）

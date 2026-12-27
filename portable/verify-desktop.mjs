@@ -27,6 +27,7 @@ import { parseAsarBuffer, readAsarFile, walkAsarEntries } from './asar-format.mj
 // 内置预设引用的插件行：包、入口、@deepseek-ai 依赖闭包都得在运行时段里（与便携版 / npm 同一份判据）
 import { asarAccessor, checkPresetRows } from './check-preset-rows.mjs'
 import { verifyHistory } from './patch-ptc-history.mjs'
+import { verifyWelcomeBundle } from './patch-desktop-welcome-retry.mjs'
 import { patchRoute } from './patch-tool-schema.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -102,6 +103,10 @@ function main() {
       check(!('dshMandatoryUpdatePolicy' in packaged), 'no embedded Platform policy in packaged manifest')
       check(typeof packaged.version === 'string', 'packaged version', String(packaged.version))
     } catch (error) { problems.push(`FAIL asar manifest — ${error instanceof Error ? error.message : String(error)}`) }
+    try {
+      verifyWelcomeBundle(readAsarFile(buffer, 'lib/main.js').toString('utf8'))
+      notes.push('ok   desktop: retry a reset welcome read once')
+    } catch (error) { problems.push(`FAIL welcome retry — ${error instanceof Error ? error.message : String(error)}`) }
   } else problems.push('FAIL resources/app.asar missing')
 
   // 预设行：缺一个包，用户「新建会话」就是 agent-preset/invalid: <row> (<pkg>): never started

@@ -152,9 +152,10 @@ function main() {
 
   writePackageEnvironment()
 
-  log('1/7', 'applying source patches (update disable / portable bootstrap / toolchain / runtime order / cua chain / computer-use / browser-use / guest devtools / pnpm notifier / acl console / cua defaults)')
+  log('1/7', 'applying source patches (update disable / portable bootstrap / welcome retry / toolchain / runtime order / cua chain / computer-use / browser-use / guest devtools / pnpm notifier / acl console / cua defaults)')
   run('patch', process.execPath, [join(HERE, 'patch-desktop-update.mjs'), SOURCE])
   run('patch', process.execPath, [join(HERE, 'patch-desktop-portable.mjs'), SOURCE])
+  run('patch', process.execPath, [join(HERE, 'patch-desktop-welcome-retry.mjs'), SOURCE])
   run('patch', process.execPath, [join(HERE, 'patch-desktop-toolchain.mjs'), SOURCE])
   run('patch', process.execPath, [join(HERE, 'patch-desktop-runtime-patch.mjs'), SOURCE])
   run('patch', process.execPath, [join(HERE, 'patch-desktop-computer-use.mjs'), SOURCE])
