@@ -4,6 +4,8 @@
 // and the spill hook covers only content. Keep the wire and disk representations intact.
 // Pack each settled row before the scanner retains the next one. Waiting for
 // freezeStoredEvents alone leaves a full uncompressed log live during validation.
+// Yield between native v4 checks rather than validating independent chunks:
+// an interrupted compaction or nested call can straddle any chunk boundary.
 // Patch only built Host modules so browser bundles never import a Node codec.
 // Retire when upstream bounds both newly appended and restored PTC history.
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
@@ -95,7 +97,7 @@ export function dshBuildPtcHistory(freeze, replay) {
 // Only the current JSONL scanner owns this collector. A decoder can emit zero,
 // one or several events for a row. Pack settled events after admission, outside
 // the recoverable parse-error handler, and include any emitted at finish().
-export function dshBuildScanner(collector, freeze, packHistory, scanned) {
+export function dshBuildScanner(collector, freeze, packHistory, scanned, scheduler, clock = performance) {
   const replay = { checking: true }
   const pack = packHistory(freeze, replay)
   let next = 0
@@ -106,20 +108,46 @@ export function dshBuildScanner(collector, freeze, packHistory, scanned) {
       events[next] = pack(events[next])
     }
   }
-  function check(events, bytes, validate) {
+  function begin(events) {
     if (events !== collector.values) throw new Error('JSONL restore replaced its event collector')
     drain()
+  }
+  function release() {
+    // Keep only the most recently decoded pair across a pause, never the full
+    // validation pass. Resume normal weak caching even on abort or corruption.
+    replay.checking = false
+    replay.last = undefined
+  }
+  function check(events, bytes, validate) {
     try {
+      begin(events)
       validate()
       scanned.set(events, bytes)
     } finally {
-      // A WeakRef created inside a synchronous pass pins its target for the
-      // entire job. Switch to normal lazy access only after the pass ends.
-      replay.checking = false
-      replay.last = undefined
+      release()
     }
   }
-  return { drain, check }
+  async function checkAsync(events, bytes, steps, signal) {
+    // One time budget for all three passes. A large nested call can cost more
+    // than many ordinary rows, so check elapsed time rather than a row count.
+    const sliceMs = 16
+    try {
+      signal?.throwIfAborted()
+      begin(events)
+      let deadline = clock.now() + sliceMs
+      for (const _ of steps) {
+        if (clock.now() < deadline) continue
+        await scheduler.yield()
+        signal?.throwIfAborted()
+        deadline = clock.now() + sliceMs
+      }
+      signal?.throwIfAborted()
+      scanned.set(events, bytes)
+    } finally {
+      release()
+    }
+  }
+  return { drain, check, checkAsync }
 }
 
 const label = 'patch-ptc-history'
@@ -134,7 +162,47 @@ const live = [
   { name: 'batch append', from: '=> createAppendEvent(snapshot, SessionSeq(startSeq + index)))',
     to: '=> this.#packPtc(createAppendEvent(snapshot, SessionSeq(startSeq + index))))' },
 ]
+// Keep the upstream predicates and their order. Both entry points drive the
+// same generator: migrations drain it synchronously, cold reads can pause it.
+const v4 = [
+  { name: 'resumable compaction prepass',
+    from: 'this.knownEventTypes = knownEventTypes;\n\t\tlet start;\n\t\tfor (const event of artifact.events) {',
+    to: ['this.knownEventTypes = knownEventTypes;', '\t}', '\t*dshOrphans() {',
+      '\t\tconst { artifact, knownEventTypes } = this;', '\t\tlet start;',
+      '\t\tfor (const event of artifact.events) {', '\t\t\tyield;',
+    ].join('\n') },
+  { name: 'one lifecycle state across pauses',
+    from: ['function assertV4LifecycleRelationships(artifact, knownEventTypes) {',
+      '\tconst state = new Relationships(artifact, knownEventTypes);',
+      '\tfor (const event of artifact.events) state.accept(event);', '}',
+    ].join('\n'),
+    to: ['function* assertV4LifecycleRelationships(artifact, knownEventTypes) {',
+      '\tconst state = new Relationships(artifact, knownEventTypes);',
+      '\tyield* state.dshOrphans();',
+      '\tfor (const event of artifact.events) {', '\t\tyield;', '\t\tstate.accept(event);', '\t}', '}',
+    ].join('\n') },
+  { name: 'sync validation contract', from: 'function assertReleasedV4Relationships(artifact, knownEventTypes) {',
+    to: ['function assertReleasedV4Relationships(artifact, knownEventTypes) {',
+      '\tfor (const _ of dshBuildV4Steps(artifact, knownEventTypes)) {}', '}',
+      'export function* dshBuildV4Steps(artifact, knownEventTypes) {',
+    ].join('\n') },
+  { name: 'resumable catalog and message checks',
+    from: 'for (const event of artifact.events) {\n\t\tif (!knownEventTypes.has(event.type)) continue;\n\t\tassertV4DeveloperData(event);',
+    to: 'for (const event of artifact.events) {\n\t\tyield;\n\t\tif (!knownEventTypes.has(event.type)) continue;\n\t\tassertV4DeveloperData(event);' },
+  { name: 'delegate lifecycle pass', from: 'assertV4LifecycleRelationships(artifact, knownEventTypes);',
+    to: 'yield* assertV4LifecycleRelationships(artifact, knownEventTypes);' },
+]
 const cold = [
+  { name: 'load native validation steps',
+    from: 'import { assertReleasedV4Relationships, assertV4RowAdmission, historicalChildCatalogSource } from "@deepseek-ai/dsh-session-format-v3-to-v4";',
+    to: 'import { dshBuildV4Steps, assertReleasedV4Relationships, assertV4RowAdmission, historicalChildCatalogSource } from "@deepseek-ai/dsh-session-format-v3-to-v4";' },
+  { name: 'plain history signal', from: 'function scanLog(buffer) {', to: 'function scanLog(buffer, signal) {' },
+  { name: 'finish plain history', from: 'return scanner.finish();', to: 'return scanner.finishAsync(signal);' },
+  { name: 'await plain history', from: '= scanLog(buffer);', to: '= await scanLog(buffer, signal);' },
+  { name: 'finish complete frames', from: 'if (tornStart === void 0) {\n\t\t\t\tconst prefix = scanner.finish();',
+    to: 'if (tornStart === void 0) {\n\t\t\t\tconst prefix = await scanner.finishAsync(signal);' },
+  { name: 'finish recovered frames', from: 'scanner.write(recoveredPlaintext);\n\t\t\tconst prefix = scanner.finish();',
+    to: 'scanner.write(recoveredPlaintext);\n\t\t\tconst prefix = await scanner.finishAsync(signal);' },
   { name: 'drop unused handoff on close', from: 'this.storage.releaseHandle(this, this.state.materialized);',
     to: 'this.state.dshFirstRead = void 0;\n\t\t\tthis.storage.releaseHandle(this, this.state.materialized);' },
   { name: 'backend read coordinator', from: 'coldLogMemo = /* @__PURE__ */ new Map();',
@@ -201,11 +269,20 @@ const cold = [
     '\tthis.coldLogMemo.delete(oldest);', '}',
   ].join('\n\t\t'), to: 'memoizeStoredLog(id, stored, bytes) {\n\t\tthis.coldLogMemo.set(id, stored, bytes);' },
   { name: 'scanner owner', from: 'this.restore = parsed.restore;',
-    to: 'this.restore = parsed.restore;\n\t\tthis.dshPtc = dshBuildScanner(this.restore.collector, freezeStoredEvent, dshBuildPtcHistory, dshScannedLogs);' },
+    to: 'this.restore = parsed.restore;\n\t\tthis.dshPtc = dshBuildScanner(this.restore.collector, freezeStoredEvent, dshBuildPtcHistory, dshScannedLogs, scheduler);' },
   { name: 'pack settled rows', from: 'this.eventCount += 1;\n\t\tthis.committedBytes = endByte;',
     to: 'this.dshPtc.drain();\n\t\tthis.eventCount += 1;\n\t\tthis.committedBytes = endByte;' },
-  { name: 'check all relationships', from: 'assertReleasedV4Relationships(artifact, KNOWN_SESSION_EVENT_TYPES);',
-    to: 'this.dshPtc.check(artifact.events, this.inputBytes, () => assertReleasedV4Relationships(artifact, KNOWN_SESSION_EVENT_TYPES));' },
+  { name: 'check all relationships',
+    from: ['finish() {', 'this.finished = true;', 'const artifact = this.restore.finish();',
+      'assertReleasedV4Relationships(artifact, KNOWN_SESSION_EVENT_TYPES);',
+    ].join('\n\t\t'),
+    to: ['finish() {', '\t\tthis.finished = true;', '\t\tconst artifact = this.restore.finish();',
+      '\t\tthis.dshPtc.check(artifact.events, this.inputBytes, () => assertReleasedV4Relationships(artifact, KNOWN_SESSION_EVENT_TYPES));',
+      '\t\treturn this.dshResult(artifact);', '\t}',
+      '\tasync finishAsync(signal) {', '\t\tthis.finished = true;', '\t\tconst artifact = this.restore.finish();',
+      '\t\tawait this.dshPtc.checkAsync(artifact.events, this.inputBytes, dshBuildV4Steps(artifact, KNOWN_SESSION_EVENT_TYPES), signal);',
+      '\t\treturn this.dshResult(artifact);', '\t}', '\tdshResult(artifact) {',
+    ].join('\n') },
   { name: 'restore', from: 'function freezeStoredEvents(events) {\n\tfor (const event of events) freezeStoredEvent(event);',
     to: [helper, common, inject(dshBuildMemo), inject(dshBuildZstd), inject(dshBuildScanner),
       'const dshScannedLogs = new WeakMap();',
@@ -220,12 +297,37 @@ const cold = [
 const query = [
   { name: 'prepared read owner', from: 'var SessionObservationReader = class {',
     to: `${common}\nvar SessionObservationReader = class {\n\tdshRead = dshBuildReads();` },
+  { name: 'bound observation retries', from: 'for (;;) {\n\t\t\tthrowIfObservationAborted(signal);\n\t\t\tconst live = this.ctx.sessions.get(sessionId);',
+    to: 'let dshRetried = false;\n\t\tfor (;;) {\n\t\t\tthrowIfObservationAborted(signal);\n\t\t\tconst live = this.ctx.sessions.get(sessionId);' },
+  { name: 'capture source before stat', from: 'const snapshot = await this.statSource(persistence, sessionId, signal);',
+    to: 'const dshOwner = persistence.identity;\n\t\t\tconst dshBefore = this.cache.get(sessionId);\n\t\t\tconst snapshot = await this.statSource(persistence, sessionId, signal);' },
+  { name: 'check source after stat', from: 'let entry = this.cachedEntry(persistence.identity, sessionId, snapshot.revision);',
+    to: ['throwIfObservationAborted(signal);',
+      'const dshChanged = () => this.ctx.get("sessionPersistence")?.identity !== dshOwner;',
+      'if (dshChanged()) {',
+      '\tif (dshRetried) throw new SessionQueryError("Session backend changed during both reads", "SESSION_QUERY_SOURCE_CONFLICT");',
+      '\tdshRetried = true;', '\tcontinue;', '}',
+      'let entry = this.cachedEntry(dshOwner, sessionId, snapshot.revision);',
+    ].join('\n\t\t\t') },
   { name: 'share prepared reads', from: 'data = await this.loadSource(sessionId, signal);',
-    to: 'data = await this.dshRead(sessionId, persistence.identity, snapshot.revision, signal, false, shared => this.loadSource(sessionId, shared));' },
+    to: 'data = await this.dshRead(sessionId, dshOwner, snapshot.revision, signal, false, shared => this.loadSource(sessionId, shared));' },
   { name: 'keep cancellation classification', from: 'if (!hasCode(error, SESSION_DATA_CORRUPT)) throw error;',
     to: 'throwIfObservationAborted(signal);\n\t\t\t\t\tif (!hasCode(error, SESSION_DATA_CORRUPT)) throw error;' },
-  { name: 'reuse concurrent lease entry', from: 'entry = {\n\t\t\t\t\tpersistedEventCount: data.persistedEventCount ?? data.seq,',
-    to: 'entry = this.cachedEntry(persistence.identity, sessionId, snapshot.revision) ?? {\n\t\t\t\t\tdshBytes: snapshot.sizeBytes,\n\t\t\t\t\tpersistedEventCount: data.persistedEventCount ?? data.seq,' },
+  // SessionData does not carry the file revision. Bracket the open with stat,
+  // and do not replace a different generation published while either stat waited.
+  { name: 'validate observation before publication', from: 'entry = {\n\t\t\t\t\tpersistedEventCount: data.persistedEventCount ?? data.seq,',
+    to: ['const dshAfter = dshChanged() ? undefined : await this.statSource(persistence, sessionId, signal);',
+      'throwIfObservationAborted(signal);',
+      'const dshLive = this.ctx.sessions.get(sessionId);',
+      'if (dshLive !== undefined) return this.live(dshLive, projectionMode);',
+      'entry = this.cachedEntry(dshOwner, sessionId, snapshot.revision);',
+      'if (!dshAfter || dshChanged() || dshAfter.revision !== snapshot.revision || dshAfter.sizeBytes !== snapshot.sizeBytes',
+      '  || (!entry && this.cache.has(sessionId) && this.cache.get(sessionId) !== dshBefore)) {',
+      '\tif (dshRetried) throw new SessionQueryError("Session changed during both reads", "SESSION_QUERY_SOURCE_CONFLICT");',
+      '\tdshRetried = true;', '\tcontinue;', '}',
+      'entry ??= {', '\tdshBytes: dshAfter.sizeBytes,',
+      '\tpersistedEventCount: data.persistedEventCount ?? data.seq,',
+    ].join('\n\t\t\t\t') },
   { name: 'cache only successful observations', from: 'this.store(sessionId, entry);',
     to: '// Publish only after projection succeeds.' },
   { name: 'pin before returning', from: 'return this.preparedLease(sessionId, entry, projections);',
@@ -247,6 +349,7 @@ const resume = [
 const targets = [
   ['live', 'core', 'session-store', live],
   ['cold', 'session', 'session-persistence-jsonl', cold],
+  ['v4', 'session', 'session-format-v3-to-v4', v4],
   ['query', 'session-query', 'session-query', query],
   ['resume', 'experimental', 'session-auto-resume', resume],
 ]
@@ -266,6 +369,15 @@ export function patchText(source, kind) {
   })
   const freezeAnchor = { live: 'const event = deepFreeze({', cold: 'function freezeStoredEvent(event) {' }[kind]
   if (freezeAnchor && countOccurrences(normalized, freezeAnchor) !== 1) throw new Error(`${label}: ${kind} freeze function changed`)
+  // A second caller could silently skip a now-lazy generator or its prepass.
+  if (kind === 'v4' && (countOccurrences(normalized, 'new Relationships(') !== 1
+    || countOccurrences(normalized, 'assertV4LifecycleRelationships(') !== 2)) {
+    throw new Error(`${label}: unexpected v4 lifecycle call sites`)
+  }
+  if (kind === 'cold' && (countOccurrences(normalized, 'scanLog(') !== 2
+    || !/^import \{ scheduler \} from ["']node:timers\/promises["'];?$/m.test(normalized))) {
+    throw new Error(`${label}: unexpected cold read scheduler or scanLog call sites`)
+  }
   const marked = edits.some(e => normalized.includes(e.to))
   if (marked) {
     const original = edits.reduceRight((s, edit) => s.replace(edit.to, () => edit.from), normalized)
@@ -279,7 +391,7 @@ export function patchText(source, kind) {
 }
 
 // The scanner consumes a private collector. Refuse a changed codec at build
-// time, before any of the four modules is replaced.
+// time, before any target module is replaced.
 function checkCollector(source) {
   for (const anchor of ['this.decoder.decodeRow(rowValue, this.collector);', 'events: this.collector.values',
     'collector = new SessionFormatEventCollector();']) {

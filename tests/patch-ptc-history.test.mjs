@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { serialize } from 'node:v8'
-import { dshBuildPtcHistory, patchHistory, patchText, verifyHistory } from '../portable/patch-ptc-history.mjs'
+import { dshBuildPtcHistory, dshBuildScanner, patchHistory, patchText, verifyHistory } from '../portable/patch-ptc-history.mjs'
 
 const live = `
 function deepFreeze(value) {
@@ -31,10 +31,47 @@ var Session = class Session {
   }
 }
 export { Session }`
+const v4 = `
+var Relationships = class {
+	orphanCompactions = /* @__PURE__ */ new Set();
+	constructor(artifact, knownEventTypes) {
+		this.artifact = artifact;
+		this.knownEventTypes = knownEventTypes;
+		let start;
+		for (const event of artifact.events) {
+			if (!knownEventTypes.has(event.type)) continue;
+			if (event.type === "compaction/start") start = event.seq;
+      if (event.type === 'session/end-seed') this.orphanCompactions.add(start)
+    }
+  }
+  accept(event) { this.artifact.accept(event, this.orphanCompactions) }
+}
+function assertV4LifecycleRelationships(artifact, knownEventTypes) {
+	const state = new Relationships(artifact, knownEventTypes);
+	for (const event of artifact.events) state.accept(event);
+}
+function assertReleasedV4Relationships(artifact, knownEventTypes) {
+	const ids = /* @__PURE__ */ new Set();
+	const names = /* @__PURE__ */ new Set();
+	for (const event of artifact.events) {
+		if (!knownEventTypes.has(event.type)) continue;
+		assertV4DeveloperData(event);
+    if (event.id && ids.has(event.id)) throw Error('duplicate id')
+    if (event.id) ids.add(event.id)
+  }
+	assertV4LifecycleRelationships(artifact, knownEventTypes);
+}
+function assertV4DeveloperData(event) { if (event.bad) throw Error('invalid row') }
+export { assertReleasedV4Relationships }`
 const cold = `
+import { scheduler } from 'node:timers/promises'
+import { assertReleasedV4Relationships, assertV4RowAdmission, historicalChildCatalogSource } from '@deepseek-ai/dsh-session-format-v3-to-v4';
+function scanLog(buffer) {
+  const scanner = new Scanner(buffer)
+  return scanner.finish();
+}
 const COLD_LOG_MEMO_MAX_ENTRIES = 2
 const KNOWN_SESSION_EVENT_TYPES = new Set()
-function assertReleasedV4Relationships(artifact) { artifact.validate?.(artifact.events) }
 class Scanner {
   constructor(parsed) {
     this.restore = parsed.restore;
@@ -47,8 +84,9 @@ class Scanner {
 		this.committedBytes = endByte;
   }
   finish() {
-    const artifact = this.restore.finish()
-    assertReleasedV4Relationships(artifact, KNOWN_SESSION_EVENT_TYPES);
+		this.finished = true;
+		const artifact = this.restore.finish();
+		assertReleasedV4Relationships(artifact, KNOWN_SESSION_EVENT_TYPES);
     return freezeStoredEvents(artifact.events)
   }
 }
@@ -102,19 +140,29 @@ class Backend {
     const SessionLogScanner = class {
       constructor(header) { this.data = [header] }
       checkpoint() { return this.data }
+      write() {}
+      async finishAsync() { return this.data }
     }
     const headerFrame = decodedFrames.next();
 			const scanner = new SessionLogScanner(headerFrame.value);
 			let remainingFrames = frames.length - 1;
     for (const frame of decodedFrames) scanner.data.push(frame)
     const complete = scanner.checkpoint();
-    if (tornStart === undefined) return { complete }
-    return { complete, tornTruncateTo: tornStart, tail: buffer.subarray(tornStart) }
+    if (!complete.length) throw Error('empty frame list')
+    if (tornStart === void 0) {
+				const prefix = scanner.finish();
+      return { complete: prefix }
+    }
+    const recoveredPlaintext = buffer.subarray(tornStart)
+    scanner.write(recoveredPlaintext);
+			const prefix = scanner.finish();
+    return { complete: prefix, tornTruncateTo: tornStart, tail: buffer.subarray(tornStart) }
   }
   async decodeStoredLog(path, expectedId, buffer, revision, signal) {
     this.calls++
     let parsed
     if (this.compression === "zstd") parsed = await this.readZstdPrefix(buffer, signal);
+    if (this.compression === "plain") parsed = scanLog(buffer);
     const events = parsed?.complete ?? []
     const stored = { events, revision, status: 'current' }
     this.memoizeStoredLog(expectedId, stored);
@@ -153,29 +201,42 @@ unsettledPolicy: policySchema.default("ask"),
 concurrency: Schema.natural().min(1).default(2)`
 const query = `
 const SESSION_DATA_CORRUPT = 'corrupt'
+class SessionQueryError extends Error { constructor(message, code) { super(message); this.code = code } }
 const hasCode = (e, c) => e.code === c
 function throwIfObservationAborted(signal) { if (signal?.aborted) throw Error('query aborted') }
 var SessionObservationReader = class {
   cache = new Map()
   cacheCapacity = 5
-  async read(sessionId, snapshot, signal, persistence, project) {
-    const { revision } = snapshot
-    let entry = this.cachedEntry(persistence.identity, sessionId, revision)
-    if (!entry) {
-      let data
-      try { data = await this.loadSource(sessionId, signal); } catch (error) {
-        if (!hasCode(error, SESSION_DATA_CORRUPT)) throw error;
-        throw Error('corrupt')
-      }
-      throwIfObservationAborted(signal)
-      entry = {
+  statSource(persistence, id, signal) { return persistence.stat(signal) }
+  async read(sessionId, options = {}) {
+    const { signal, project = () => {} } = options
+		for (;;) {
+			throwIfObservationAborted(signal);
+			const live = this.ctx.sessions.get(sessionId);
+      if (live) return live
+      const persistence = this.ctx.get("sessionPersistence");
+			const snapshot = await this.statSource(persistence, sessionId, signal);
+			const attachedDuringStat = this.ctx.sessions.get(sessionId);
+      if (attachedDuringStat) return attachedDuringStat
+			let entry = this.cachedEntry(persistence.identity, sessionId, snapshot.revision);
+      if (!entry) {
+        let data
+        try { data = await this.loadSource(sessionId, signal); } catch (error) {
+          if (!hasCode(error, SESSION_DATA_CORRUPT)) throw error;
+          throw Error("corrupt")
+        }
+        throwIfObservationAborted(signal)
+        const attached = this.ctx.sessions.get(sessionId)
+        if (attached) return attached
+        entry = {
 					persistedEventCount: data.persistedEventCount ?? data.seq,
-        data, revision, owner: persistence.identity, refs: 0,
+          data, revision: snapshot.revision, owner: persistence.identity, refs: 0,
+        }
+        this.store(sessionId, entry);
       }
-      this.store(sessionId, entry);
+      const projections = project(entry)
+      return this.preparedLease(sessionId, entry, projections);
     }
-    const projections = project(entry)
-    return this.preparedLease(sessionId, entry, projections);
   }
   cachedEntry(owner, id, rev) {
     const e = this.cache.get(id)
@@ -198,7 +259,14 @@ var SessionObservationReader = class {
 export { SessionObservationReader }
 `
 
-const load = text => import('data:text/javascript;base64,' + Buffer.from(text).toString('base64'))
+// Keep the package specifier in the anchor fixture; only execution uses the stub.
+const formatStub = [
+  'export function assertReleasedV4Relationships(a) { a.validate?.(a.events) }',
+  'export function* dshBuildV4Steps(a) { yield; a.validate?.(a.events) }',
+  'export const assertV4RowAdmission = 0, historicalChildCatalogSource = 0',
+].join('\n')
+const url = text => 'data:text/javascript;base64,' + Buffer.from(text).toString('base64')
+const load = text => import(url(text.replace('@deepseek-ai/dsh-session-format-v3-to-v4', url(formatStub))))
 const start = 'tool/ptc-dispatch-start'
 const end = 'tool/ptc-dispatch'
 const big = '汉语🌊'.repeat(2500)
@@ -239,10 +307,12 @@ test('both built layouts are checked before writes and the smoke detects lost ed
     const c = path('session-query', 'session-query')
     const d = path('experimental', 'session-auto-resume')
     const f = path('session', 'session-format')
+    const v = path('session', 'session-format-v3-to-v4')
     mkdirSync(path('core', 'session'), { recursive: true })
-    for (const dir of [a, b, c, d, f]) mkdirSync(dir, { recursive: true })
+    for (const dir of [a, b, c, d, f, v]) mkdirSync(dir, { recursive: true })
     const file = dir => join(dir, 'index.js')
     writeFileSync(file(a), live)
+    writeFileSync(file(v), v4)
     writeFileSync(file(c), query)
     writeFileSync(file(d), resume)
     writeFileSync(file(f), format)
@@ -254,11 +324,20 @@ test('both built layouts are checked before writes and the smoke detects lost ed
     assert.throws(() => patchHistory(base), /resume|recovery/)
     assert.equal(readFileSync(file(b), 'utf8'), cold)
     writeFileSync(file(d), resume)
-    assert.equal(patchHistory(base), 4)
+    writeFileSync(file(v), v4.replace('state.accept(event)', 'other'))
+    assert.throws(() => patchHistory(base), /v4/)
+    assert.equal(readFileSync(file(b), 'utf8'), cold)
+    writeFileSync(file(v), v4)
+    assert.equal(patchHistory(base), 5)
     assert.equal(patchHistory(base), 0)
     const access = { exists: () => mode !== 'legacy', read: p => readFileSync(file(
-      p.includes('jsonl') ? b : p.includes('query') ? c : p.includes('resume') ? d : p.includes('format') ? f : a), 'utf8') }
+      p.includes('jsonl') ? b : p.includes('query') ? c : p.includes('resume') ? d
+        : p.includes('v3-to-v4') ? v : p.includes('format') ? f : a), 'utf8') }
     verifyHistory(access)
+    const patchedV4 = readFileSync(file(v), 'utf8')
+    writeFileSync(file(v), v4)
+    assert.throws(() => verifyHistory(access), /missing v4/)
+    writeFileSync(file(v), patchedV4)
     writeFileSync(file(f), format.replace('this.decoder', 'other'))
     assert.throws(() => verifyHistory(access), /collector/)
     writeFileSync(file(f), format)
@@ -377,6 +456,94 @@ test('relationship failure is preserved and never poisons a later scanner', asyn
   assert.ok(!Object.isFrozen(values))
 })
 
+test('v4 preserves all three ordered passes, including inherited compaction state, across yields', async () => {
+  const source = patchText(v4, 'v4')
+  assert.equal(patchText(source, 'v4'), source)
+  assert.throws(() => patchText(source.replace('yield* state.dshOrphans();', ''), 'v4'), /partial/)
+  assert.throws(() => patchText(v4 + v4, 'v4'), /lifecycle call sites/)
+  assert.throws(() => patchText(v4 + 'new Relationships(a, b)', 'v4'), /lifecycle call sites/)
+  assert.throws(() => patchText(cold.replace('node:timers/promises', 'other'), 'cold'), /scheduler/)
+  assert.throws(() => patchText(cold + 'scanLog(bytes)', 'cold'), /call sites/)
+  assert.throws(() => patchText(cold.replace('dsh-session-format-v3-to-v4', 'other'), 'cold'), /native validation steps/)
+  assert.throws(() => patchText(v4 + 'assertV4LifecycleRelationships(a, b)', 'v4'), /lifecycle call sites/)
+  const original = await load(v4)
+  const { assertReleasedV4Relationships: sync, dshBuildV4Steps: steps } = await load(source)
+  const events = [{ type: 'compaction/start', seq: 4, id: 'x' }, { type: 'ignored', bad: true },
+    { type: 'session/end-seed' }, { type: 'end', id: 'y' }]
+  const known = new Set(['compaction/start', 'session/end-seed', 'end'])
+  const seen = []
+  const artifact = { events, accept(row, orphans) { assert.ok(orphans.has(4)); seen.push(row.type) } }
+  assert.equal(sync(artifact, known), undefined)
+  assert.deepEqual(seen.splice(0), events.map(e => e.type))
+  assert.equal([...steps(artifact, known)].length, 3 * events.length)
+  assert.deepEqual(seen.splice(0), events.map(e => e.type))
+  events.at(-1).id = 'x'
+  for (const validate of [original.assertReleasedV4Relationships, sync, () => [...steps(artifact, known)]]) {
+    assert.throws(() => validate(artifact, known), /duplicate id/)
+  }
+  assert.deepEqual(seen, [])
+})
+
+test('sliced validation aborts at the next pause, closes the iterator and never publishes a prefix', async () => {
+  const controller = new AbortController()
+  const values = [], scanned = new WeakMap()
+  let now = 0, pauses = 0, closed = false, replay, visited = 0
+  const scheduler = { async yield() { pauses++; controller.abort() } }
+  const capture = (_, state) => { replay = state; return row => row }
+  const scanner = dshBuildScanner({ values }, Object.freeze, capture, scanned, scheduler, { now: () => now })
+  function* steps() {
+    try {
+      replay.last = { value: {} }
+      for (let i = 0; i < 3; i++) { visited++; now += 100; yield }
+    } finally { closed = true }
+  }
+  await assert.rejects(scanner.checkAsync(values, 91, steps(), controller.signal), { name: 'AbortError' })
+  assert.deepEqual({ pauses, visited, closed }, { pauses: 1, visited: 1, closed: true })
+  assert.equal(scanned.has(values), false)
+  assert.equal(replay.checking, false)
+  assert.equal(replay.last, undefined)
+  const fresh = dshBuildScanner({ values }, Object.freeze, capture, scanned, scheduler, { now: () => now })
+  await fresh.checkAsync(values, 91, [])
+  assert.equal(scanned.get(values), 91)
+  assert.equal(pauses, 1)
+})
+
+test('async restore keeps the native iterator across pauses and rejects a late exception', async () => {
+  const { dshBuildV4Steps } = await load(patchText(v4, 'v4'))
+  const events = [{ type: 'compaction/start', seq: 9 }, { type: 'session/end-seed' }]
+  const known = new Set(events.map(row => row.type))
+  const scanned = new WeakMap()
+  let pauses = 0, now = 0, visits = 0
+  const scheduler = { async yield() { pauses++; assert.equal(scanned.has(events), false) } }
+  const scanner = dshBuildScanner({ values: events }, Object.freeze, () => row => row, scanned, scheduler,
+    { now: () => (now += 100) })
+  const error = new Error('late relationship mismatch')
+  const artifact = { events, accept(row, orphans) {
+    assert.ok(orphans.has(9))
+    visits++
+    if (row === events[1]) throw error
+  } }
+  await assert.rejects(scanner.checkAsync(events, 33, dshBuildV4Steps(artifact, known)), e => e === error)
+  assert.equal(visits, 2)
+  assert.equal(pauses, 6)
+  assert.equal(scanned.has(events), false)
+})
+
+test('async and synchronous finish both reject a mismatched pair; plain restore awaits validation', async () => {
+  const { Scanner, Backend } = await load(patchText(cold, 'cold'))
+  const corrupt = () => {
+    const values = [event(start, 'a'), event(end, 'a', big + 'changed')]
+    return { restore: { collector: { values }, finish: () => ({ events: values,
+      validate(rows) { assert.deepEqual(rows[0].data.arguments, rows[1].data.arguments) },
+    }) } }
+  }
+  assert.throws(() => new Scanner(corrupt()).finish(), assert.AssertionError)
+  await assert.rejects(new Scanner(corrupt()).finishAsync(), assert.AssertionError)
+  const backend = Object.assign(new Backend(), { compression: 'plain' })
+  await assert.rejects(backend.decodeStoredLog('path', 'id', corrupt(), 1), assert.AssertionError)
+  assert.equal(backend.coldLogMemo.get('id'), undefined)
+})
+
 test('batched restore consumes one header and only repairs the final partial frame at its absolute offset', async () => {
   const { Backend } = await load(patchText(cold, 'cold'))
   const backend = new Backend()
@@ -416,13 +583,89 @@ test('persistence read handoff expires on a changed revision and is released on 
   assert.equal(handle.state.dshFirstRead, undefined)
 })
 
-test('observations share one open but own their leases, discard failures and classify aborts', async () => {
+async function observationFixture() {
   const { SessionObservationReader } = await load(patchText(query, 'query'))
   const reader = new SessionObservationReader()
+  const source = { identity: 'p', revision: 1, sizeBytes: 16, stats: 0, opens: 0,
+    stat() { this.stats++; return { revision: this.revision, sizeBytes: this.sizeBytes } },
+  }
+  reader.ctx = { get: () => source, sessions: { get: () => undefined } }
+  reader.loadSource = async () => ({ seq: ++source.opens })
+  return { reader, source, observe: signal => reader.read('A', { signal }) }
+}
+
+test('growth on open retries the new generation once and charges its actual size', async () => {
+  const { reader, source, observe } = await observationFixture()
+  reader.loadSource = async () => {
+    source.revision = 2
+    source.sizeBytes = 142447693
+    return { seq: ++source.opens }
+  }
+  const [a, b] = await Promise.all([observe(), observe()])
+  assert.equal(source.opens, 2)
+  assert.equal(a.entry, b.entry)
+  assert.equal(a.entry.revision, 2)
+  assert.equal(a.entry.dshBytes, source.sizeBytes)
+  a.release(); b.release()
+  assert.equal(reader.cache.size, 0)
+})
+
+test('unstable size, generation or backend cannot poison the cache or loop', async () => {
+  for (const field of ['revision', 'sizeBytes', 'identity']) {
+    const { reader, source, observe } = await observationFixture()
+    reader.loadSource = async () => { source[field] += 1; return { seq: ++source.opens } }
+    await assert.rejects(observe(), { code: 'SESSION_QUERY_SOURCE_CONFLICT' })
+    assert.equal(source.opens, 2)
+    assert.equal(reader.cache.size, 0)
+  }
+})
+
+test('a late stale read cannot replace a newer entry, even if its last stat is stale', async () => {
+  const { reader, source, observe } = await observationFixture()
+  const slow = Promise.withResolvers(), started = Promise.withResolvers()
+  const stat = source.stat.bind(source)
+  source.stat = () => {
+    const snapshot = stat()
+    if (source.stats !== 2) return snapshot
+    started.resolve()
+    return slow.promise.then(() => snapshot)
+  }
+  const old = observe()
+  await started.promise
+  source.revision++
+  const recent = await observe()
+  slow.resolve()
+  const late = await old
+  assert.equal(late.entry, recent.entry)
+  assert.equal(source.opens, 2)
+  recent.release(); late.release()
+})
+
+test('post-load cancellation and failed revalidation leave no entry behind', async () => {
+  const { reader, source, observe } = await observationFixture()
+  const controller = new AbortController()
+  const stat = source.stat.bind(source)
+  source.stat = () => {
+    const snapshot = stat()
+    if (source.stats === 2) controller.abort()
+    if (source.stats === 4) throw Error('stat failed')
+    return snapshot
+  }
+  await assert.rejects(observe(controller.signal), /query aborted/)
+  await assert.rejects(observe(), /stat failed/)
+  assert.equal(reader.cache.size, 0)
+  const ok = await observe()
+  ok.release()
+  assert.equal(source.opens, 3)
+})
+
+test('observations share one open but own their leases, discard failures and classify aborts', async () => {
+  const { reader, source } = await observationFixture()
+  source.sizeBytes = 10 ** 9
   let calls = 0
   const wait = Promise.withResolvers()
   reader.loadSource = () => { calls++; return wait.promise }
-  const observe = (signal, project = () => {}) => reader.read('A', { revision: 1, sizeBytes: 10 ** 9 }, signal, { identity: 'p' }, project)
+  const observe = (signal, project = () => {}) => reader.read('A', { signal, project })
   const controller = new AbortController()
   const abandoned = observe(controller.signal), first = observe(), second = observe()
   controller.abort()
