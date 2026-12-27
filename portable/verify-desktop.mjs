@@ -112,7 +112,7 @@ function main() {
         exists: path => fs.exists(`node_modules/@deepseek-ai/${path}`),
         read: path => fs.read(`node_modules/@deepseek-ai/${path}`),
       })
-      notes.push('ok   runtime: PTC history packed on append and JSONL restore')
+      notes.push('ok   runtime: streaming PTC history, bounded reads and startup recovery defaults')
       const llm = fs.read('node_modules/@deepseek-ai/dsh-llm/lib/index.js')
       check(patchRoute(llm) === llm, 'runtime: Gemini request schema projection')
       const rows = checkPresetRows(fs)
