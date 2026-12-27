@@ -62,7 +62,8 @@ Upstream ships installers, writes to the user profile, and has a few problems th
 | v2 sessions rejected by migration | Adds the historical kind `instruction-hint` to the v2→v3 allow-list, so batch migration rejects nothing | 🟢🔵 | `patch-native-code.mjs` (built) |
 | Gemini rejects tool declarations | Remove non-string enums from the final Gemini request only. Other models, stored declarations and examples retain their original constraints. | 🟢🔵 | `patch-tool-schema.mjs` (built) |
 | Session write lock stops excluding | The Windows named semaphore hashes the **reparse-resolved** path, so a DSH_HOME reached through a junction, subst drive, or link still locks | 🟢🔵 | `patch-session-lock.mjs` (built) |
-| Long session recovery | Pack nested tool fields as records are decoded. Reuse a single expanded argument during validation. Coalesce reads of the same revision and queue large files. Keep the full on-disk history. | 🟢🔵 | `patch-ptc-history.mjs` (built) |
+| Long session recovery | Pack nested tool fields as records are decoded. Keep one expanded argument and yield between events during validation so the Host can handle other requests. Coalesce reads of the same revision and queue large files. Keep the full on-disk history. | 🟢🔵 | `patch-ptc-history.mjs` (built) |
+| Restart recovery card | Earlier reports are separate from current choices. Closing a report does not block or repeat a pending decision. | 🟢🔵 | `patch-recovery-card.mjs` (source) |
 | Desktop startup fails on a reset connection | Retry the initial read of the welcome state once if the same Host is still ready and the response body was interrupted by `ECONNRESET`. | 🔵 | `patch-desktop-welcome-retry.mjs` (source) |
 | Every desktop sandbox command exits `0xC0000142` | Electron is a GUI-subsystem image, so the ACL sandbox runner has no console and the restricted child dies in DLL init; the runner now calls `AllocConsole` first | 🔵 | `patch-windows-acl-runner-console.mjs` (source) |
 
@@ -124,7 +125,9 @@ dsh-portable/
 
 After an interruption, the default is to ask which sessions to continue and restore one at a time. Explicit `session-auto-resume` settings take precedence. This does not pause scheduled tasks.
 
-The query and JSONL caches each budget 64 MiB for idle history. Active readers keep their snapshots. Requests for the same revision share a load until the last reader cancels. Each JSONL backend reads one current session file over 64 MiB at a time. It reads large Zstandard logs in 4 MiB blocks and carries incomplete frames across blocks. A single frame can require more memory. Reopening a large session can cost extra CPU.
+“Don’t continue” applies only to the current interruption. **Recovery history** shows earlier startups and their results. You can close a report while a decision is pending. If confirmation is delayed, the app requests a fresh view without resending your decision. If the result is still unclear, check the current status before retrying. A report whose dismissal could not be confirmed reappears.
+
+The query and JSONL caches each budget 64 MiB for idle history. The query cache uses file size; the current JSONL format also accounts for expanded bytes. If the source changes during a read, the query retries once and then reports a conflict instead of caching mismatched data. Active readers keep their snapshots. Requests for the same revision share a load until the last reader cancels. Each JSONL backend reads one current session file over 64 MiB at a time. It reads large Zstandard logs in 4 MiB blocks and carries incomplete frames across blocks. A single frame can require more memory. Reopening a large session can cost extra CPU.
 
 ### Updating
 
