@@ -3,7 +3,7 @@
 //   1) 源码缺 build 产物时，能从 hoisted 根 node_modules 兜底补齐（schemastery 场景）。
 //   2) 部署图里某 @deepseek-ai 依赖在所有来源都缺失时，终止构建（非零退出）+ 明确报错。
 // 用独立临时 fixture 构造，不依赖真实上游；可本地跑，也可在 CI 里跑。
-import { mkdtemp, writeFile, mkdir, rm, stat, symlink, lstat } from 'node:fs/promises';
+import { mkdtemp, writeFile, mkdir, rm, stat, symlink, readdir, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -88,6 +88,11 @@ async function runScript(wsRoot, target) {
   return { code: r.status, out, err: '' };
 }
 async function existsDir(p) { try { await stat(p); return true; } catch { return false; } }
+// 联结点在 lstat 里可能报成普通目录；父目录的 Dirent 能可靠识别联结点与符号链接。
+async function isLinked(parent, name) {
+  const entries = await readdir(parent, { withFileTypes: true });
+  return entries.some((e) => e.name === name && e.isSymbolicLink());
+}
 
 // ---- 场景 1：schemastery 在 hoisted 有 lib，源码无 lib → 兜底补齐，构建通过 ----
 {
@@ -155,9 +160,56 @@ async function existsDir(p) { try { await stat(p); return true; } catch { return
   const r = await runScript(f.wsRoot, f.target);
   ok(r.code === 0, '场景4: 符号链接替换为真实副本后构建通过 (exit 0)');
   ok(r.out.includes('符号链接'), '场景4: 日志标注替换符号链接');
-  const st = await lstat(targetSche);
-  ok(!st.isSymbolicLink(), '场景4: schemastery 已不再是符号链接');
+  ok(!(await isLinked(f.target, 'schemastery')), '场景4: schemastery 已不再是符号链接/联结点');
   ok(await existsDir(join(targetSche, 'lib', 'index.mjs')), '场景4: 真实副本含 lib 产物');
+  ok(await existsDir(join(targetSche, 'package.json')), '场景4: 真实副本含 package.json');
+  ok((await realpath(targetSche)) !== (await realpath(join(srcSche, 'lib'))),
+      '场景4: 目标不再指向源码目录');
+  ok(!(await existsDir(join(srcSche, 'lib', 'lib'))) && !(await existsDir(join(srcSche, 'lib', 'package.json'))),
+      '场景4: 未通过联结点写回源码目录');
+  await rm(f.base, { recursive: true, force: true });
+}
+
+// ---- 场景 4b：链接目标带现成清单（Windows 上目录名大小写不同）→ 仍替换 ----
+{
+  const f = await fixture({ hoistedHas: true });
+  const srcSche = join(f.wsRoot, 'vendor', 'schemastery');
+  await mkdir(join(srcSche, 'lib'), { recursive: true });
+  await writeFile(join(srcSche, 'lib', 'index.mjs'), 'export default {};\n');
+  const linkName = process.platform === 'win32' ? 'ScheMastery' : 'schemastery';
+  const targetSche = join(f.target, linkName);
+  // 联结点指向含 package.json 与 lib 的源码目录：只看清单存在的旧逻辑会 continue 留下链接
+  await symlink(srcSche, targetSche, 'junction');
+  const r = await runScript(f.wsRoot, f.target);
+  ok(r.code === 0, '场景4b: 带现成清单的链接仍替换后构建通过 (exit 0)');
+  ok(r.out.includes('符号链接'), '场景4b: 日志标注替换符号链接');
+  ok(!(await isLinked(f.target, 'schemastery')), '场景4b: 不再是指向带清单目录的链接');
+  ok(await existsDir(join(f.target, 'schemastery', 'lib', 'index.mjs')), '场景4b: 真实副本含 lib 产物');
+  ok(await existsDir(join(f.target, 'schemastery', 'package.json')), '场景4b: 真实副本含 package.json');
+  ok((await realpath(join(f.target, 'schemastery'))) !== (await realpath(srcSche)),
+      '场景4b: 目标不再指向带清单的源码目录');
+  ok(!(await existsDir(join(srcSche, 'lib', 'lib'))) && await existsDir(join(srcSche, 'lib', 'index.mjs')),
+      '场景4b: 源码目录保持原样');
+  await rm(f.base, { recursive: true, force: true });
+}
+
+// ---- 场景 4c：悬空联结点 → 仍替换为真实副本 ----
+{
+  const f = await fixture({ hoistedHas: true });
+  const srcSche = join(f.wsRoot, 'vendor', 'schemastery');
+  await mkdir(join(srcSche, 'lib'), { recursive: true });
+  await writeFile(join(srcSche, 'lib', 'index.mjs'), 'export default {};\n');
+  const targetSche = join(f.target, 'schemastery');
+  const gone = join(f.base, 'gone-target');
+  await mkdir(gone);
+  await symlink(gone, targetSche, 'junction');
+  await rm(gone, { recursive: true, force: true }); // 目标已删除，联结点悬空
+  const r = await runScript(f.wsRoot, f.target);
+  ok(r.code === 0, '场景4c: 悬空联结点替换为真实副本后构建通过 (exit 0)');
+  ok(r.out.includes('符号链接'), '场景4c: 日志标注替换符号链接');
+  ok(!(await isLinked(f.target, 'schemastery')), '场景4c: 悬空联结点已被真实目录取代');
+  ok(await existsDir(join(targetSche, 'lib', 'index.mjs')), '场景4c: 真实副本含 lib 产物');
+  ok(await existsDir(join(targetSche, 'package.json')), '场景4c: 真实副本含 package.json');
   await rm(f.base, { recursive: true, force: true });
 }
 

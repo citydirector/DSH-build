@@ -11,7 +11,7 @@
 // 最后校验：每个已部署的 @deepseek-ai 包要有清单（name 与目录一致）和声明的运行入口，其
 // @deepseek-ai 依赖与必需 peer 能按 Node 规则解析到（含嵌套副本），否则抛错终止构建。
 // 空目录不算包。第三方依赖由后续的 patch-dep.mjs 按种子校验，这里不查。
-import { readdir, readFile, mkdir, stat, lstat, copyFile, rm } from 'node:fs/promises';
+import { readdir, readFile, mkdir, stat, copyFile, rmdir, unlink } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { missingEntries, readManifest, resolvePackage } from './patch-dep.mjs';
 
@@ -35,9 +35,6 @@ async function* walk(dir) {
 }
 
 async function exists(p) { try { await stat(p); return true; } catch { return false; } }
-async function isSymlink(p) {
-  try { return (await lstat(p)).isSymbolicLink(); } catch { return false; }
-}
 
 async function copyDir(src, dst) {
   // 先列源目录再建目标：目标若经链接落回源目录内，也不会把新建的目录再复制一遍。
@@ -47,6 +44,18 @@ async function copyDir(src, dst) {
     const s = join(src, e.name), d = join(dst, e.name);
     if (e.isDirectory()) await copyDir(s, d);
     else await copyFile(s, d);
+  }
+}
+
+// 链接本身要移除而不是跟随：Windows 的 rm(force) 对悬空联结点会因 lstat 失败而静默保留，
+// 用 rmdir 移除目录联结点/目录符号链接；非 Windows 或文件符号链接用 unlink 移除链接本身。
+async function removeLink(p) {
+  if (process.platform !== 'win32') { await unlink(p); return; }
+  try {
+    await rmdir(p);
+  } catch (error) {
+    if (error.code !== 'ENOTDIR' && error.code !== 'EPERM') throw error;
+    await unlink(p);
   }
 }
 
@@ -63,6 +72,20 @@ for (const base of ['vendor', 'packages', 'apps', 'native']) {
 }
 
 // 2. 补齐缺失的 workspace 包 + 把符号链接替换为真实副本
+// Windows 联结点在 lstat 里会报成普通目录，但 readdir 的 Dirent 会标为符号链接。
+// 目标目录只枚举一次，记下初始链接名；Windows 名称大小写不敏感，统一小写匹配。
+// 非 ENOENT 的读取错误必须向上传递，不能当成“没有链接”而把不可判定的表项当普通目录。
+const entryKey = (name) => (process.platform === 'win32' ? name.toLowerCase() : name);
+let initialEntries;
+try {
+  initialEntries = await readdir(target, { withFileTypes: true });
+} catch (error) {
+  if (error.code !== 'ENOENT') throw error;
+  initialEntries = [];
+}
+const linkedNames = new Set(
+  initialEntries.filter((e) => e.isSymbolicLink()).map((e) => entryKey(e.name)),
+);
 let patched = 0;
 const noBuild = [];
 for (const pair of wsPkgs) {
@@ -72,9 +95,9 @@ for (const pair of wsPkgs) {
 
   // 带清单的真实目录保留（完整性在第 3 步查）；没有清单的目录按缺失处理，原地补齐。
   // 符号链接/联结点（含悬空的）→ 删除后重新生成真实副本（否则打包被跳过）
-  if (await isSymlink(dstDir)) {
+  if (linkedNames.has(entryKey(short))) {
     console.log(`[patch] ${short} 是符号链接，替换为真实副本`);
-    await rm(dstDir, { recursive: true, force: true });
+    await removeLink(dstDir);
   } else if (await exists(join(dstDir, 'package.json'))) {
     continue;
   }
