@@ -7,7 +7,7 @@
 # 4. patch-ptc-history 压缩嵌套工具的大字段，磁盘会话保持原样。
 # 输入（env）：UPSTREAM_SHA（迁移器读 DSH_BUILD_COMMIT）
 $ErrorActionPreference = 'Stop'
-foreach ($script in @('patch-native-code', 'patch-session-lock', 'patch-tool-schema', 'patch-ptc-history')) {
+foreach ($script in @('patch-native-code', 'patch-session-lock', 'patch-tool-schema', 'patch-ptc-history', 'patch-lazy-history')) {
   $patchOptions = @()
   if ($script -eq 'patch-native-code') { $patchOptions += '--require-both' }
   node "_build_repo\portable\$script.mjs" portable\app\node_modules\@deepseek-ai @patchOptions

@@ -27,6 +27,7 @@ import { parseAsarBuffer, readAsarFile, walkAsarEntries } from './asar-format.mj
 // 内置预设引用的插件行：包、入口、@deepseek-ai 依赖闭包都得在运行时段里（与便携版 / npm 同一份判据）
 import { asarAccessor, checkPresetRows } from './check-preset-rows.mjs'
 import { verifyHistory } from './patch-ptc-history.mjs'
+import { verifyLazyHistory } from './patch-lazy-history.mjs'
 import { verifyRecoveryBundle } from './patch-recovery-card.mjs'
 import { verifyWelcomeBundle } from './patch-desktop-welcome-retry.mjs'
 import { patchRoute } from './patch-tool-schema.mjs'
@@ -119,6 +120,8 @@ function main() {
         read: path => fs.read(`node_modules/@deepseek-ai/${path}`),
       })
       notes.push('ok   runtime: streaming PTC history, bounded reads and startup recovery defaults')
+      verifyLazyHistory(path => fs.read(`node_modules/@deepseek-ai/${path}`))
+      notes.push('ok   runtime: bounded history, client and transport schemas')
       verifyRecoveryBundle(fs.read('node_modules/@deepseek-ai/dsh-session-auto-resume/lib/client.js'))
       notes.push('ok   client: independent recovery actions and earlier reports')
       const llm = fs.read('node_modules/@deepseek-ai/dsh-llm/lib/index.js')

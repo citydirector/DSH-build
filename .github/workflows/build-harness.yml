@@ -282,6 +282,8 @@ jobs:
       # 在 build:official 编译浏览器模块前修改源码。
       - name: Separate restart reports from pending recovery decisions
         run: node _build_repo/portable/patch-recovery-card.mjs .
+      - name: Enable opt-in read-only history windows
+        run: node _build_repo/portable/patch-lazy-client.mjs .
       # 上游 CUA 源码不动。
       - name: Apply CUA default bundle
         run: node _build_repo/portable/patch-cua-defaults.mjs .

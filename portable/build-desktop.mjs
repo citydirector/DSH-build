@@ -157,6 +157,7 @@ function main() {
   run('patch', process.execPath, [join(HERE, 'patch-desktop-portable.mjs'), SOURCE])
   run('patch', process.execPath, [join(HERE, 'patch-desktop-welcome-retry.mjs'), SOURCE])
   run('patch', process.execPath, [join(HERE, 'patch-recovery-card.mjs'), SOURCE])
+  run('patch', process.execPath, [join(HERE, 'patch-lazy-client.mjs'), SOURCE])
   run('patch', process.execPath, [join(HERE, 'patch-desktop-toolchain.mjs'), SOURCE])
   run('patch', process.execPath, [join(HERE, 'patch-desktop-runtime-patch.mjs'), SOURCE])
   run('patch', process.execPath, [join(HERE, 'patch-desktop-computer-use.mjs'), SOURCE])
@@ -212,6 +213,7 @@ function main() {
   run('P4', process.execPath, [join(HERE, 'patch-session-lock.mjs'), SOURCE])
   // P5 targets Host JS only, after compilation and before runtime packaging.
   run('P5', process.execPath, [join(HERE, 'patch-ptc-history.mjs'), SOURCE])
+  run('P6', process.execPath, [join(HERE, 'patch-lazy-history.mjs'), SOURCE])
   // P1 会改动个别客户端产物（如 packages/api/session-controller/lib/client.js），
   // 而客户端构建记录是 build:official 结束时算的；在其后重算，release:pack 的摘要校验才看得到真实产物。
   log('3b/7', 'refreshing the client build record after P1')

@@ -13,6 +13,8 @@ if ($LASTEXITCODE -ne 0) { throw "随包 node.exe $bundledNode 不满足上游 e
 if ($LASTEXITCODE -ne 0) { throw "会话恢复卡补丁不完整（退出码 $LASTEXITCODE）" }
 & portable\node\node.exe _build_repo\portable\patch-ptc-history.mjs portable\app\node_modules\@deepseek-ai --check
 if ($LASTEXITCODE -ne 0) { throw "PTC 历史记录补丁不完整（退出码 $LASTEXITCODE）" }
+& portable\node\node.exe _build_repo\portable\patch-lazy-history.mjs portable\app\node_modules\@deepseek-ai --verify
+if ($LASTEXITCODE -ne 0) { throw "按需浏览补丁不完整（退出码 $LASTEXITCODE）" }
 & portable\node\node.exe _build_repo\portable\patch-tool-schema.mjs portable\app\node_modules\@deepseek-ai --check
 if ($LASTEXITCODE -ne 0) { throw "模型路由补丁不完整（退出码 $LASTEXITCODE）" }
 
