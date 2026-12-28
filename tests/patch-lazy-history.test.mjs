@@ -164,6 +164,29 @@ test('all client edits require unique anchors and complete, repeatable installat
   }
 })
 
+test('history preview resolves the card width inside the composer side clearance', () => {
+  const root = 'packages/client/ui-conversation/src/client/skeleton/'
+  const view = patchClientText(root + 'ConversationContent.tsx', '      {inputBar}')
+  assert.match(view, /className=\{css\.historyPreviewFrame\}>\s*<div className=\{css\.historyPreview\} data-dsh-history="tail-v1"/)
+  const css = patchClientText(root + 'ConversationRoot.module.css', '.composerStack {')
+  assert.match(css, /\.historyPreviewFrame \{[^}]*padding-inline: var\(--dsh-composer-side-clearance\);/)
+  const preview = css.match(/\.historyPreview \{([^}]*)\}/)[1]
+  assert.ok(preview.includes('box-sizing: border-box;'))
+  assert.ok(preview.includes('width: 100%;'))
+  assert.ok(preview.includes('max-width: var(--dsh-composer-card-max-width);'))
+  assert.ok(preview.includes('margin-inline: auto;'))
+  assert.match(css, /\.historyPreview span \{[^}]*overflow-wrap: anywhere;/)
+  assert.match(css, /\.historyPreview button \{[^}]*flex: none;/)
+})
+
+test('stale preview markup and styles cannot receive a second banner', () => {
+  const root = 'packages/client/ui-conversation/src/client/skeleton/'
+  const view = '<div className={css.historyPreview} />\n      {inputBar}'
+  const styles = '.historyPreview { display: flex; }\n.composerStack {'
+  assert.throws(() => patchClientText(root + 'ConversationContent.tsx', view), /stale history preview/)
+  assert.throws(() => patchClientText(root + 'ConversationRoot.module.css', styles), /stale history preview/)
+})
+
 test('only a separate negotiated frame can omit the projection baseline', () => {
   const contract = clientEdits.find(e => e.file.endsWith('/src/types.ts')).file
   const source = clientEdits.filter(e => e.file === contract).map(e => e.from).join('\n')

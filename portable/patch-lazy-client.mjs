@@ -194,16 +194,26 @@ export const clientEdits = [
     '        seats.delete(binding)'),
   edit(ui + 'ConversationContent.tsx', 'native history action', '      {inputBar}',
     '      {session?.dshOpenHistory !== undefined && (',
-    '        <div className={css.historyPreview} data-dsh-history="tail-v1">',
-    "          <span>{document.documentElement.lang.startsWith('zh') ? '只读浏览 · 发送消息或使用斜杠命令将恢复会话' : 'Browsing history · Sending or using slash commands restores the session'}</span>",
-    '          <button type="button" onClick={() => { void session.dshOpenHistory?.() }}>',
-    "            {document.documentElement.lang.startsWith('zh') ? '完整打开' : 'Open fully'}",
-    '          </button>',
+    '        <div className={css.historyPreviewFrame}>',
+    '          <div className={css.historyPreview} data-dsh-history="tail-v1">',
+    "            <span>{document.documentElement.lang.startsWith('zh') ? '只读浏览 · 发送消息或使用斜杠命令将恢复会话' : 'Browsing history · Sending or using slash commands restores the session'}</span>",
+    '            <button type="button" onClick={() => { void session.dshOpenHistory?.() }}>',
+    "              {document.documentElement.lang.startsWith('zh') ? '完整打开' : 'Open fully'}",
+    '            </button>',
+    '          </div>',
     '        </div>',
     '      )}',
     '      {inputBar}'),
   edit(ui + 'ConversationRoot.module.css', 'use the Composer theme', '.composerStack {',
+    // Match InputBar.root before resolving the percentage cap used in embedded views.
+    '.historyPreviewFrame {',
+    '  padding-inline: var(--dsh-composer-side-clearance);',
+    '}',
     '.historyPreview {',
+    '  box-sizing: border-box;',
+    '  width: 100%;',
+    '  max-width: var(--dsh-composer-card-max-width);',
+    '  margin-inline: auto;',
     '  display: flex;',
     '  align-items: center;',
     '  justify-content: space-between;',
@@ -211,6 +221,10 @@ export const clientEdits = [
     '  padding: 4px 8px;',
     '  font-size: 12px;',
     '  color: var(--dsw-alias-label-secondary);',
+    '}',
+    '.historyPreview span {',
+    '  min-width: 0;',
+    '  overflow-wrap: anywhere;',
     '}',
     '.historyPreview button {',
     '  flex: none;',
@@ -235,6 +249,10 @@ export function patchClientText(file, raw) {
       if (countOccurrences(text, edit.to) !== 1) throw new Error(`partial lazy client patch: ${edit.name}`)
       original = original.replace(edit.to, () => edit.from)
     }
+  }
+  // Earlier preview markup keeps both upstream anchors. Never insert a second banner over it.
+  if (file.startsWith(ui) && original.includes('.historyPreview')) {
+    throw new Error(`partial lazy client patch: stale history preview in ${file}`)
   }
   const result = applyEditsToText(original, edits, 'lazy client', file)
   if (!edits.length || result.applied.length !== edits.length || (marked && result.text !== text)) throw new Error(`partial lazy client: ${file}`)
