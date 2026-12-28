@@ -164,6 +164,19 @@ test('all client edits require unique anchors and complete, repeatable installat
   }
 })
 
+test('preview journal omits missing state and preserves native projection baselines', async () => {
+  const edits = clientEdits.filter(e => e.file.endsWith('/transport.ts'))
+  const output = patchClientText(edits[0].file, edits.map(e => e.from).join('\n'))
+  const mapping = edits.find(e => e.from.trim() === 'projections: frame.projections,')
+  assert.ok(output.includes(mapping.to))
+  assert.ok(!output.includes(mapping.from))
+  const code = `export default frame => ({ ${mapping.to} })`
+  const { default: journal } = await import('data:text/javascript,' + encodeURIComponent(code))
+  assert.deepEqual(journal({}), {})
+  const projections = { asOfSeq: 51, values: {} }
+  assert.equal(journal({ projections }).projections, projections)
+})
+
 test('host adapter fails closed on a partial patch and missing or duplicate symbols', () => {
   const raw = ['var SessionQueryEngine = class extends Service {', 'this._observations = new SessionObservationReader(ctx, preparedSessionCacheSize);', 'async loadSource(sessionId, signal) {}', 'observeSession(sessionId, options = {}) {', 'return this._observations.read(sessionId, options);', '}', '}'].join('\n')
   const patched = patchLazyModule(raw, 'query')

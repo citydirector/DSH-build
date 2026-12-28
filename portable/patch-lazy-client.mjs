@@ -47,6 +47,8 @@ export const clientEdits = [
   edit(transport, 'publish revision', '            header: frame.header,',
     '            header: frame.header,',
     '            ...(this.dshRevision === undefined ? {} : { dshTail: this.dshRevision }),'),
+  edit(transport, 'omit an unavailable projection baseline', '            projections: frame.projections,',
+    '            ...(frame.projections === undefined ? {} : { projections: frame.projections }),'),
   edit(transport, 'pin pages', '      { address: this.address, throughSeq, ...request },',
     '      { address: this.address, throughSeq, ...request,',
     '        ...(this.dshRevision === undefined ? {} : { dshTail: this.dshRevision }) },'),
