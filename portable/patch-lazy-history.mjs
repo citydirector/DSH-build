@@ -137,9 +137,15 @@ export function verifyLazyHistory(read) {
   if (!controller.includes('tail-v1') || !controller.includes('dshOpenHistory') || !view.includes('data-dsh-history')) {
     throw new Error(`${label}: missing compiled preview client`)
   }
+  // Losing either check after bundling would activate the Agent on every cold view.
+  for (const name of ['commands', 'agent-preset']) {
+    if (!read(`dsh-client-ui-${name}/lib/client.js`).includes('dshOpenHistory')) {
+      throw new Error(`${label}: missing deferred ${name} lookup`)
+    }
+  }
   for (const target of ['host', 'remote-client']) {
     const schema = read(`dsh-api-session-controller/lib/typert.${target}.js`)
-    if (countOccurrences(schema, 'dshTail') < 4) throw new Error(`${label}: missing ${target} history schema`)
+    if (!schema.includes('history-preview') || countOccurrences(schema, 'dshTail') < 4) throw new Error(`${label}: missing ${target} history schema`)
   }
   for (const [kind, [group, name]] of Object.entries(modules)) {
     const text = read(`dsh-${group === 'api' ? 'api-' : ''}${name}/lib/index.js`)

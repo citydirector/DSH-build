@@ -187,6 +187,67 @@ test('preview journal omits missing state and preserves native projection baseli
   assert.equal(journal({ projections }).projections, projections)
 })
 
+async function useEdit(name, wrap) {
+  const { to } = clientEdits.find(e => e.name === name)
+  const code = wrap(to)
+  return (await import('data:text/javascript,' + encodeURIComponent(code))).default
+}
+
+test('catalog warming never resolves a preview Agent or caches an empty catalog', async () => {
+  const fetch = await useEdit('defer agent-backed command catalog', code => [
+    'export default async (ctx, session, demand) => {',
+    'const reference = { binding: { session } }, state = session.getSnapshot(), sessionId = 1',
+    code, 'return result', '}',
+  ].join('\n'))
+  const finish = await useEdit('leave unrequested commands cold', code => [
+    'export default async function (entry, demand) {',
+    'const epoch = entry.epoch, sessionId = 1', code,
+    'entry.commands = commands', "entry.state = 'ready'", '}',
+  ].join('\n'))
+  const calls = []
+  const ctx = { remote: { commands: { list() { calls.push('list'); return ['plugin'] } } } }
+  let state = { openState: 'open', async dshOpenHistory() { calls.push('restore'); state = { openState: 'open' } } }
+  const session = { getSnapshot: () => state }
+  const directory = { fetchCommands: (_, demand) => fetch(ctx, session, demand), finish }
+  const entry = { epoch: 1, commands: ['stale'], state: 'pending' }
+  await directory.finish(entry, false)
+  assert.equal(entry.state, 'cold')
+  assert.deepEqual(entry.commands, [])
+  assert.deepEqual(calls, [])
+  await directory.finish(entry, true)
+  assert.deepEqual(calls, ['restore', 'list'])
+  assert.equal(entry.state, 'ready')
+  assert.deepEqual(entry.commands, ['plugin'])
+  state = { openState: 'open', async dshOpenHistory() { state = { openState: 'error', openError: Error('denied') } } }
+  await assert.rejects(directory.finish(entry, true), /denied/)
+  assert.deepEqual(calls, ['restore', 'list'])
+})
+
+test('unrecorded presets refresh once on native open and stop with the binding', async () => {
+  const start = clientEdits.find(e => e.name === 'bind composition to the active generation').to
+  const stop = clientEdits.find(e => e.name === 'release composition listener').to
+  const bind = await useEdit('refresh preset after native open', code => [
+    'export default (binding, seat) => {', start.slice(0, start.indexOf('const seat =')),
+    code.slice(0, code.indexOf('const stop =')),
+    'return () => {', stop.slice(0, stop.indexOf('stop()')), '}', '}',
+  ].join('\n'))
+  let state, listener, requests = 0
+  state = { openState: 'loading' }
+  const session = { getSnapshot: () => state, subscribe(fn) { listener = fn; return () => { listener = undefined } } }
+  const unbind = bind({ session }, { load() { requests++ } })
+  state = { openState: 'open', dshOpenHistory() {} }
+  listener()
+  state = { openState: 'loading' }
+  listener()
+  assert.equal(requests, 0)
+  state = { openState: 'open' }
+  listener()
+  listener()
+  assert.equal(requests, 1)
+  unbind()
+  assert.equal(listener, undefined)
+})
+
 test('host adapter fails closed on a partial patch and missing or duplicate symbols', () => {
   const raw = ['var SessionQueryEngine = class extends Service {', 'this._observations = new SessionObservationReader(ctx, preparedSessionCacheSize);', 'async loadSource(sessionId, signal) {}', 'observeSession(sessionId, options = {}) {', 'return this._observations.read(sessionId, options);', '}', '}'].join('\n')
   const patched = patchLazyModule(raw, 'query')

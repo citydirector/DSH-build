@@ -63,7 +63,7 @@
 | Gemini 拒绝工具声明 | 仅在发给 Gemini 的请求副本中移除非字符串枚举。其他模型、已存工具声明和示例保留原始约束 | 🟢🔵 | `patch-tool-schema.mjs`（产物） |
 | 会话写锁失效 | Windows 命名信号量改为对**解析符号链接后的真实路径**取哈希；经 junction / subst / 链接的 DSH_HOME 也能互斥 | 🟢🔵 | `patch-session-lock.mjs`（产物） |
 | 长会话恢复 | 逐条解码并压缩嵌套工具字段，校验时只复用最近一份展开的参数，分段让宿主处理其他请求，保留完整配对检查。之后同步读取时，每份历史最多缓存两个已展开的对象。只读期间保留原始快照，后台激活复核版本后可复用。同一版本合并读取，大文件排队，磁盘历史保持完整。 | 🟢🔵 | `patch-ptc-history.mjs`（产物） |
-| 大会话按需浏览 | 对至少 8 MiB、未激活且没有分叉的 V4 Zstandard 日志，首次请求最近至多 12 条消息，上滚按页加载。点**完整打开**或发送消息时恢复会话和插件状态。自定义读取、文件变化、窗口无法确认时使用原生恢复。启动前设 `DSH_LAZY_HISTORY=0` 可关闭。 | 🟢🔵 | `patch-lazy-client.mjs` · `patch-lazy-history.mjs` |
+| 大会话按需浏览 | 对至少 8 MiB、未激活且没有分叉的 V4 Zstandard 日志，首次请求最近至多 12 条消息，点**加载更早**按页查看。点**完整打开**、发送消息或请求斜杠命令时恢复会话和插件状态。插件主动请求 Agent 也能触发原生恢复。自定义读取、文件变化、窗口无法确认时使用原生恢复。启动前设 `DSH_LAZY_HISTORY=0` 可关闭。 | 🟢🔵 | `patch-lazy-client.mjs` · `patch-lazy-history.mjs` |
 | 重启恢复卡 | 历史记录和本次选择分开显示，单独关闭旧报告不影响正在提交的决定。 | 🟢🔵 | `patch-recovery-card.mjs`（源码） |
 | 启动时读取欢迎页状态遭遇连接重置 | 首次读取响应正文时遇到 `ECONNRESET`，若原宿主仍然就绪，自动重试一次。 | 🔵 | `patch-desktop-welcome-retry.mjs`（源码） |
 | 桌面端沙箱命令一律 `0xC0000142` | Electron 是 GUI 子系统，ACL 沙箱 runner 没有控制台，受限子进程在 DLL 初始化时就退出；现在 runner 会先 `AllocConsole` | 🔵 | `patch-windows-acl-runner-console.mjs`（源码） |
