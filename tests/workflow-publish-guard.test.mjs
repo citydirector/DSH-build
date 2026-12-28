@@ -45,6 +45,21 @@ test('release 的 if 只在 main / dev 上放行', () => {
   assert.doesNotMatch(condition, /always\(/u)
 })
 
+test('trial refs have no release target and build jobs can only read contents', () => {
+  const resolve = readFileSync(join(ROOT, 'ci', 'resolve-target.sh'), 'utf8').replaceAll('\r\n', '\n')
+  const boundary = resolve.indexOf('case "$REF_NAME" in\n  main|dev) ;;\n  *) channel=trial; tag= ;;\nesac')
+  assert.ok(boundary > resolve.indexOf('case "$INPUT_CHANNEL" in'))
+  assert.ok(boundary < resolve.indexOf('echo "channel=$channel"'))
+  assert.ok(boundary < resolve.indexOf('echo "release_tag=$tag"'))
+  assert.equal(LINES[LINES.indexOf('permissions:') + 1], '  contents: read')
+  assert.deepEqual(LINES.filter(line => line.trim() === 'contents: write'), ['      contents: write'])
+  assert.ok(jobLines('release').includes('      contents: write'))
+  const condition = jobField('release', 'if')
+  assert.ok(condition.includes("github.ref_type == 'branch'"))
+  assert.ok(condition.includes("needs.check.outputs.channel != 'trial'"))
+  assert.ok(condition.includes("needs.check.outputs.release_tag != ''"))
+})
+
 test('发布动作只存在于 release job 内', () => {
   const release = jobLines('release')
   for (const script of ['ci/release/publish.sh', 'ci/release/advance-pin.sh']) {

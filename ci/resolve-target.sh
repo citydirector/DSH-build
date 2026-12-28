@@ -14,6 +14,11 @@ if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
     dev)  channel=dev;  tag=dsh-dev-latest ;;
   esac
 fi
+# 试用分支只上传构建附件。即使显式选择发布通道，也不向下游传递共享标签。
+case "$REF_NAME" in
+  main|dev) ;;
+  *) channel=trial; tag= ;;
+esac
 echo "channel=$channel" >> "$GITHUB_OUTPUT"
 echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
 

@@ -20,6 +20,7 @@ on:
       - "tests/**"
       - "ci/**"
       - ".github/workflows/**"
+  # 试用分支仅上传附件，通道选择仅适用于 main 和 dev。
   # 手动触发一律构建（不跳过）。channel 默认 auto = 跟随分支；
   # 显式选 main 只刷 dsh-master-latest（稳定 tag），选 dev 只刷 dsh-dev-latest（预发布 tag）——
   # 这样在 main 分支上手动验证流水线时不会误刷稳定通道。
@@ -35,11 +36,11 @@ on:
 # 同通道并发会互相删掉 release/tag，可能发出资产不全或 body 与资产不同源的产物。
 # 不同通道 group 不同，仍可并行。
 concurrency:
-  group: build-${{ inputs.channel == 'main' && 'main' || inputs.channel == 'dev' && 'dev' || github.ref_name == 'main' && 'main' || 'dev' }}
+  group: build-${{ (github.ref_name != 'main' && github.ref_name != 'dev') && github.ref || inputs.channel == 'main' && 'main' || inputs.channel == 'dev' && 'dev' || github.ref_name == 'main' && 'main' || 'dev' }}
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -459,7 +460,9 @@ jobs:
     # ref（我们正是用 feat 分支 dispatch 跑真实构建验收）—— 那种运行 skip 通常是 false，
     # 若不按分支收紧，publish.sh 会覆盖 dsh-dev-latest / dsh-master-latest 资产，
     # dev 通道还会 advance-pin.sh 往分支推 pin。feat/topic 分支只构建与验收，不发布。
-    if: needs.check.outputs.skip != 'true' && (github.ref_name == 'main' || github.ref_name == 'dev')
+    if: needs.check.outputs.skip != 'true' && (github.ref_name == 'main' || github.ref_name == 'dev') && github.ref_type == 'branch' && needs.check.outputs.channel != 'trial' && needs.check.outputs.release_tag != ''
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     env:
       RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
@@ -530,6 +533,7 @@ jobs:
           path: error-artifact
         continue-on-error: true
       - name: Send failure notification
+        if: github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main'
         env:
           SC3_UID: ${{ secrets.SC3_UID }}
           SC3_SENDKEY: ${{ secrets.SC3_SENDKEY }}
