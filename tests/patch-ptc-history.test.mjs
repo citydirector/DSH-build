@@ -108,6 +108,13 @@ class Backend {
 		const current = await readStableJsonlFile(selected.sourcePath, signal);
 		return this.decodeStoredLog(selected.sourcePath, id, current.bytes, fileRevision(current.identity), signal);
   }
+  readRange(source, offset, length) {
+		this.observedLength = source.events.length;
+		return {
+			eventState: source.eventState,
+			events: source.events.slice(offset, offset + length)
+		};
+  }
   handoff(stored) {
     let state
     if (!stored) state = {}
@@ -191,6 +198,18 @@ function freezeStoredEvents(events) {
   return { events }
 }
 export { freezeStoredEvents }`
+const persisted = `
+class ReadonlyArraySessionData {}
+var ReadonlyPersistedSessionData = class extends ReadonlyArraySessionData {
+  constructor(log) { super(); this.events = log.events }
+};
+export function openRead(read) {
+  const stored = read.events
+  const log = { events: [...stored, { type: "turn/end" }] }
+  const data = new ReadonlyPersistedSessionData(log, this, { persistedEventCount: SessionLogOffset(stored.length) });
+  return data
+}
+const SessionLogOffset = n => n`
 const format = [
   'this.decoder.decodeRow(rowValue, this.collector);',
   'events: this.collector.values', 'events: this.collector.values',
@@ -306,14 +325,16 @@ test('both built layouts are checked before writes and the smoke detects lost ed
     const b = path('session', 'session-persistence-jsonl')
     const c = path('session-query', 'session-query')
     const d = path('experimental', 'session-auto-resume')
+    const p = path('session', 'session-data-persisted')
     const f = path('session', 'session-format')
     const v = path('session', 'session-format-v3-to-v4')
     mkdirSync(path('core', 'session'), { recursive: true })
-    for (const dir of [a, b, c, d, f, v]) mkdirSync(dir, { recursive: true })
+    for (const dir of [a, b, c, d, f, v, p]) mkdirSync(dir, { recursive: true })
     const file = dir => join(dir, 'index.js')
     writeFileSync(file(a), live)
     writeFileSync(file(v), v4)
     writeFileSync(file(c), query)
+    writeFileSync(file(p), persisted)
     writeFileSync(file(d), resume)
     writeFileSync(file(f), format)
     writeFileSync(file(b), cold.replace('for (const event of events)', 'changed'))
@@ -328,11 +349,11 @@ test('both built layouts are checked before writes and the smoke detects lost ed
     assert.throws(() => patchHistory(base), /v4/)
     assert.equal(readFileSync(file(b), 'utf8'), cold)
     writeFileSync(file(v), v4)
-    assert.equal(patchHistory(base), 5)
+    assert.equal(patchHistory(base), 6)
     assert.equal(patchHistory(base), 0)
-    const access = { exists: () => mode !== 'legacy', read: p => readFileSync(file(
-      p.includes('jsonl') ? b : p.includes('query') ? c : p.includes('resume') ? d
-        : p.includes('v3-to-v4') ? v : p.includes('format') ? f : a), 'utf8') }
+    const access = { exists: () => mode !== 'legacy', read: name => readFileSync(file(
+      name.includes('persisted') ? p : name.includes('jsonl') ? b : name.includes('query') ? c : name.includes('resume') ? d
+        : name.includes('v3-to-v4') ? v : name.includes('format') ? f : a), 'utf8') }
     verifyHistory(access)
     const patchedV4 = readFileSync(file(v), 'utf8')
     writeFileSync(file(v), v4)
@@ -344,6 +365,77 @@ test('both built layouts are checked before writes and the smoke detects lost ed
     writeFileSync(file(a), live)
     assert.throws(() => verifyHistory(access), /missing live/)
   }
+})
+
+test('a synchronous walk retains two recent fields per owner and releases them at the next microtask', async () => {
+  const pack = dshBuildPtcHistory(Object.freeze)
+  const [a, b, c] = ['a', 'b', 'c'].map(id => pack(event(end, id)))
+  const first = a.data.arguments
+  const second = b.data.arguments
+  assert.equal(a.data.arguments, first)
+  const other = dshBuildPtcHistory(Object.freeze)(event(end, 'a'))
+  assert.notEqual(other.data.arguments, first)
+  const third = c.data.arguments
+  assert.equal(b.data.arguments, second)
+  assert.notEqual(a.data.arguments, first)
+  assert.equal(c.data.arguments, third)
+  await Promise.resolve()
+  assert.notEqual(c.data.arguments, third)
+  assert.deepEqual(c.data.arguments, third)
+  assert.ok(Object.isFrozen(c.data.arguments))
+})
+
+test('only a matching start within the scratch limit avoids a second compression', t => {
+  const replay = { checking: true }
+  const zlib = process.getBuiltinModule('zlib')
+  const compress = t.mock.method(zlib, 'zstdCompressSync')
+  const pack = dshBuildPtcHistory(Object.freeze, replay)
+  const startA = pack(event(start, 'a'))
+  assert.equal(getter(startA), getter(pack(event(end, 'a'))))
+  assert.equal(compress.mock.callCount(), 1)
+  assert.equal(replay.pair, undefined)
+  const startB = pack(event(start, 'b'))
+  const changed = pack(event(end, 'b', big.slice(0, -2) + '🐳'))
+  assert.notEqual(getter(changed), getter(startB))
+  assert.equal(compress.mock.callCount(), 3)
+  const threshold = 1024 * 1024
+  const sized = size => 'a'.repeat(size - serialize({ arg: 'a'.repeat(threshold) }).length + threshold)
+  const at = pack(event(start, 'at', sized(threshold)))
+  assert.equal(replay.pair.raw.length, threshold)
+  assert.equal(getter(at), getter(pack(event(end, 'at', sized(threshold)))))
+  assert.equal(compress.mock.callCount(), 4)
+  const arg = sized(threshold + 1)
+  assert.equal(serialize({ arg }).length, threshold + 1)
+  const large = pack(event(start, 'c', arg))
+  assert.equal(replay.pair, undefined)
+  assert.equal(getter(large), getter(pack(event(end, 'c', arg))))
+  assert.equal(compress.mock.callCount(), 6)
+  pack(event(start, 'd'))
+  pack({ type: 'turn/end' })
+  assert.equal(replay.pair, undefined)
+})
+
+test('only complete current reads can keep the physical log through read-only promotion', async () => {
+  const code = patchText(persisted, 'persisted')
+  assert.equal(patchText(code, 'persisted'), code)
+  assert.throws(() => patchText(persisted.replace('const data =', 'var data ='), 'persisted'), /retain validated prefix/)
+  assert.throws(() => patchText(persisted + persisted, 'persisted'), /found 2/)
+  assert.throws(() => patchText(code.replace('dshFrozenReads.set', 'different.set'), 'persisted'), /partial/)
+  const { Backend, dshReadSources } = await load(patchText(cold, 'cold') + '\nexport { dshReadSources }')
+  const { openRead, dshFrozenReads } = await load(code + '\nexport { dshFrozenReads }')
+  const handle = new Backend()
+  const source = { status: 'current', eventState: 'shared-frozen', events: Object.freeze([{}, {}]) }
+  const read = handle.readRange(source, 0, Number.MAX_SAFE_INTEGER)
+  const data = openRead(read)
+  assert.equal(dshReadSources.get(dshFrozenReads.get(data)), source)
+  assert.equal(source.events.length, 2)
+  assert.equal(data.events.length, 3)
+  assert.notEqual(read.events, source.events)
+  assert.equal(read.events[0], source.events[0])
+  assert.equal(dshReadSources.has(handle.readRange(source, 0, 1)), false)
+  assert.equal(dshReadSources.has(handle.readRange(source, 1, 2)), false)
+  assert.equal(dshReadSources.has(handle.readRange({ ...source, status: 'prepared' }, 0, 2)), false)
+  assert.equal(dshFrozenReads.has(openRead({ ...read, eventState: 'detached' })), false)
 })
 
 test('live and restored payloads remain lossless, share paired getters and retain frozen snapshots', async () => {

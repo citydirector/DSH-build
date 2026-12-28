@@ -23,18 +23,31 @@ export function dshBuildPtcHistory(freeze, replay) {
   const options = { params: { [constants.ZSTD_c_compressionLevel]: 1 } }
   const pending = new Map()
 
-  // Keep the getter outside the encoding scope so it cannot retain the input graph.
+  // Creating or dereferencing a WeakRef keeps its target alive for the entire
+  // JavaScript job. A synchronous history walk must be able to collect past
+  // fields before it returns. Keep just the two most recent decoded objects
+  // per owner for adjacent reads, then release both at the microtask checkpoint.
+  let last, previous
+  function clearDecoded() {
+    last = previous = undefined
+  }
   function reader(bytes, compressed) {
-    let cached
     return function readPtcField() {
-      if (replay?.checking && replay.last?.bytes === bytes) return replay.last.value
-      const previous = cached?.deref()
-      if (previous !== undefined) return previous
+      if (replay?.checking) {
+        if (replay.last?.bytes === bytes) return replay.last.value
+      } else {
+        if (last?.bytes === bytes) return last.value
+        if (previous?.bytes === bytes) return previous.value
+      }
       const value = deserialize(compressed ? zstdDecompressSync(bytes) : bytes)
       if (value !== null && typeof value === 'object') {
         freeze(value)
         if (replay?.checking) replay.last = { bytes, value }
-        else cached = new WeakRef(value)
+        else {
+          if (!last) queueMicrotask(clearDecoded)
+          previous = last
+          last = { bytes, value }
+        }
       }
       return value
     }
@@ -51,7 +64,9 @@ export function dshBuildPtcHistory(freeze, replay) {
     return false
   }
 
-  function encode(value) {
+  // Compare one recent start before recompressing the matching result. Cap the
+  // extra scratch space independently of the number of outstanding subcalls.
+  function encode(value, remember, match) {
     if (value == null) return
     let raw
     try {
@@ -61,31 +76,41 @@ export function dshBuildPtcHistory(freeze, replay) {
       if (error instanceof RangeError) return
       throw error
     }
-    if (raw.length < 4096 || tooDeep(value)) return
+    if (raw.length < 4096) return
+    if (match && raw.equals(match.raw)) return match.encoded
+    if (tooDeep(value)) return
     const packed = zstdCompressSync(raw, options)
     const compressed = packed.length < raw.length
     // A short zstd result can be a slice of a much larger native output slab.
     const bytes = compressed ? Buffer.allocUnsafeSlow(packed.length) : raw
     if (compressed) packed.copy(bytes)
-    return { bytes, compressed, get: reader(bytes, compressed) }
+    const encoded = { bytes, compressed, get: reader(bytes, compressed) }
+    if (remember && raw.length <= 1024 * 1024) replay.pair = { raw, encoded }
+    return encoded
   }
 
   return function packPtcEvent(event) {
-    if (event.type === 'turn/end') pending.clear()
+    if (event.type === 'turn/end') {
+      pending.clear()
+      if (replay) replay.pair = undefined
+    }
     const start = event.type === 'tool/ptc-dispatch-start'
     if (!start && event.type !== 'tool/ptc-dispatch') return event
     const { data } = event
     const id = data.subCallId
     const prior = pending.get(id)
     pending.delete(id)
+    const pair = !start && prior && replay?.pair?.encoded === prior ? replay.pair : undefined
+    if (replay && (start || pair)) replay.pair = undefined
     let copy
     for (const field of ['arguments', 'content', 'meta']) {
       if (!Object.hasOwn(data, field)) continue
-      let encoded = encode(data[field])
+      const args = field === 'arguments'
+      let encoded = encode(data[field], args && start && replay?.checking, args && pair)
       if (!encoded) continue
-      if (field === 'arguments') {
+      if (args) {
         if (start) pending.set(id, encoded)
-        else if (prior && prior.compressed === encoded.compressed && prior.bytes.equals(encoded.bytes)) encoded = prior
+        else if (prior && prior !== encoded && prior.compressed === encoded.compressed && prior.bytes.equals(encoded.bytes)) encoded = prior
       }
       copy ??= { ...data }
       Object.defineProperty(copy, field, { enumerable: true, get: encoded.get })
@@ -111,12 +136,14 @@ export function dshBuildScanner(collector, freeze, packHistory, scanned, schedul
   function begin(events) {
     if (events !== collector.values) throw new Error('JSONL restore replaced its event collector')
     drain()
+    replay.pair = undefined
   }
   function release() {
     // Keep only the most recently decoded pair across a pause, never the full
-    // validation pass. Resume normal weak caching even on abort or corruption.
+    // validation pass. Resume bounded caching even on abort or corruption.
     replay.checking = false
     replay.last = undefined
+    replay.pair = undefined
   }
   function check(events, bytes, validate) {
     try {
@@ -207,6 +234,18 @@ const cold = [
     to: 'this.state.dshFirstRead = void 0;\n\t\t\tthis.storage.releaseHandle(this, this.state.materialized);' },
   { name: 'backend read coordinator', from: 'coldLogMemo = /* @__PURE__ */ new Map();',
     to: 'coldLogMemo = dshBuildMemo(COLD_LOG_MEMO_MAX_ENTRIES, dshHistoryBudget);\n\tdshRead = dshBuildReads();' },
+  // A full read returns a slice. Its owner retains that slice but the weak
+  // memo points at the original stored log. Keep the two alive together only
+  // during a full observation, without pinning a log from an individual event.
+  { name: 'full read backing', from: [
+    'this.observedLength = source.events.length;', 'return {',
+    '\teventState: source.eventState,', '\tevents: source.events.slice(offset, offset + length)', '};',
+  ].join('\n\t\t'), to: [
+    'this.observedLength = source.events.length;', 'const result = {',
+    '\teventState: source.eventState,', '\tevents: source.events.slice(offset, offset + length)', '};',
+    'if (offset === 0 && length >= source.events.length && source.status === "current") dshReadSources.set(result, source);',
+    'return result;',
+  ].join('\n\t\t') },
   { name: 'unify current reads', from: [
     'const probe = fileRevision(await stat(selected.sourcePath, { bigint: true }));',
     'const memoized = this.coldLogMemo.get(id);',
@@ -286,12 +325,24 @@ const cold = [
   { name: 'restore', from: 'function freezeStoredEvents(events) {\n\tfor (const event of events) freezeStoredEvent(event);',
     to: [helper, common, inject(dshBuildMemo), inject(dshBuildZstd), inject(dshBuildScanner),
       'const dshScannedLogs = new WeakMap();',
+      'const dshReadSources = new WeakMap();',
       'function freezeStoredEvents(events) {',
       '\tif (!dshScannedLogs.has(events)) {',
       '\t\tconst packPtc = dshBuildPtcHistory(freezeStoredEvent);',
       '\t\tevents = events.map(event => { freezeStoredEvent(event); return packPtc(event); });',
       '\t}',
     ].join('\n') },
+]
+
+// A retained read-only SessionData instance owns the exact validated read,
+// including the physical prefix before any synthetic interrupted-turn closers.
+// A WeakMap keeps the association private and drops it with the observation.
+const persisted = [
+  { name: 'read ownership', from: 'var ReadonlyPersistedSessionData = class extends ReadonlyArraySessionData {',
+    to: 'const dshFrozenReads = new WeakMap();\nvar ReadonlyPersistedSessionData = class extends ReadonlyArraySessionData {' },
+  { name: 'retain validated prefix',
+    from: 'const data = new ReadonlyPersistedSessionData(log, this, { persistedEventCount: SessionLogOffset(stored.length) });',
+    to: 'const data = new ReadonlyPersistedSessionData(log, this, { persistedEventCount: SessionLogOffset(stored.length) });\n\t\tif (read.eventState === "shared-frozen") dshFrozenReads.set(data, read);' },
 ]
 
 const query = [
@@ -349,6 +400,7 @@ const resume = [
 const targets = [
   ['live', 'core', 'session-store', live],
   ['cold', 'session', 'session-persistence-jsonl', cold],
+  ['persisted', 'session', 'session-data-persisted', persisted],
   ['v4', 'session', 'session-format-v3-to-v4', v4],
   ['query', 'session-query', 'session-query', query],
   ['resume', 'experimental', 'session-auto-resume', resume],

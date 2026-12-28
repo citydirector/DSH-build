@@ -175,6 +175,28 @@ test('byte budget preserves active leases and evicts oversized, unknown and olde
   assert.deepEqual([...cache.keys()], [2])
 })
 
+test('active large handoffs do not compete with the two idle slots or cross revisions', () => {
+  const memo = dshBuildMemo(2, 10)
+  const small = { status: 'current' }
+  const active = Array.from({ length: 4 }, (_, revision) => ({ status: 'current', revision }))
+  memo.set('a', small, 10)
+  active.forEach((value, i) => memo.set(i, value, 11))
+  assert.equal(memo.get('a'), small)
+  active.forEach((value, i) => assert.equal(memo.get(i), value))
+  memo.set(0, active[3], 11)
+  assert.equal(memo.get(0), active[3])
+  memo.set(0, small, 10)
+  assert.equal(memo.get(0), small)
+  assert.equal(memo.get('a'), undefined)
+  memo.set(0, active[0], 11)
+  assert.equal(memo.get(0), active[0])
+  memo.set(0, { status: 'prepared' }, 11)
+  assert.equal(memo.get(0), undefined)
+  assert.equal(memo.delete(1), true)
+  assert.equal(memo.get(1), undefined)
+  assert.equal(memo.get(2), active[2])
+})
+
 test('memo keeps byte charges across hits and never reuses unknown or oversized migrations', () => {
   const memo = dshBuildMemo(2, 10)
   const a = {}, b = {}, huge = { status: 'current' }

@@ -137,24 +137,41 @@ export function dshBuildTrim(cache, capacity, budget, keep) {
   }
 }
 
-// Keep at most the previous two validated generations. An oversize generation
-// is a weak handoff to a following promotion, never a strong cache root.
+// The idle cache has independent byte and entry limits. Large current logs
+// are reachable through a full read during promotion. Index them weakly so
+// unrelated reads cannot evict a still-owned generation or keep it alive.
 export function dshBuildMemo(limit, budget) {
   const items = new Map()
   const sizes = new WeakMap()
+  const handoffs = new Map()
+  const retired = new FinalizationRegistry(({ id, ref }) => {
+    if (handoffs.get(id) === ref) handoffs.delete(id)
+  })
+  function forget(id) {
+    const ref = handoffs.get(id)
+    if (ref) {
+      retired.unregister(ref)
+      return handoffs.delete(id)
+    }
+    return items.delete(id)
+  }
   return {
-    delete: id => items.delete(id),
+    delete: forget,
     get(id) {
-      const item = items.get(id)
-      return item?.weak ? item.weak.deref() : item?.value
+      return items.get(id)?.value ?? handoffs.get(id)?.deref()
     },
     set(id, value, bytes = sizes.get(value)) {
-      items.delete(id)
+      forget(id)
       if (!Number.isSafeInteger(bytes) || bytes < 0) return
       sizes.set(value, bytes)
       if (bytes > budget) {
-        if (value.status === 'current') items.set(id, { weak: new WeakRef(value), dshBytes: 0 })
-      } else items.set(id, { value, dshBytes: bytes })
+        if (value.status !== 'current') return
+        const ref = new WeakRef(value)
+        handoffs.set(id, ref)
+        retired.register(value, { id, ref }, ref)
+        return
+      }
+      items.set(id, { value, dshBytes: bytes })
       dshBuildTrim(items, limit, budget)
     },
   }
