@@ -150,5 +150,5 @@ export async function browseHistory(ctx, spec, signal, api) {
   signal.throwIfAborted()
   api.validate(spec.address, page)
   const tail = { cursor: page.throughSeq, records: api.records(page.events), hasMore: page.hasMore, dshTail: page.revision }
-  return opening ? { ...tail, type: 'snapshot', header: { ...page.header }, ...(cached && { projections: cached }) } : tail
+  return opening ? { ...tail, type: 'history-preview', header: { ...page.header }, ...(cached && { projections: cached }) } : tail
 }

@@ -32,7 +32,7 @@ function fixture() {
 test('native address and record mapping are authoritative for both page directions', async () => {
   const ctx = fixture()
   const preview = await browseHistory(ctx, spec, signal, api)
-  assert.equal(preview.type, 'snapshot')
+  assert.equal(preview.type, 'history-preview')
   assert.equal(preview.records[0].event, events[0])
   assert.equal(preview.dshTail, revision)
   assert.equal('projections' in preview, false)
@@ -162,6 +162,16 @@ test('all client edits require unique anchors and complete, repeatable installat
       assert.throws(() => patchClientText(file, patched.replace(edit.to, 'drift')))
     }
   }
+})
+
+test('only a separate negotiated frame can omit the projection baseline', () => {
+  const contract = clientEdits.find(e => e.file.endsWith('/src/types.ts')).file
+  const source = clientEdits.filter(e => e.file === contract).map(e => e.from).join('\n')
+    + "\n  | {\n    readonly type: 'snapshot'\n    readonly projections: SessionProjectionBaseline\n  }"
+  const patched = patchClientText(contract, source)
+  assert.ok(patched.endsWith(source.slice(source.indexOf('\n  | {'))))
+  assert.match(patched, /type: 'history-preview'[\s\S]*?dshTail: string[\s\S]*?projections\?: SessionProjectionBaseline/)
+  assert.equal(patchClientText(contract, patched), patched)
 })
 
 test('preview journal omits missing state and preserves native projection baselines', async () => {
