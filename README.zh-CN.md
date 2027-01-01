@@ -62,7 +62,7 @@
 | 浏览器里消息渲染不出来 | 比较原生构造函数时先归一化空白，识别打包器重命名的符号。遇到无法识别的守卫比较时停止构建 | 🟢🔵 | `patch-native-code.mjs`（产物） |
 | v2 会话迁移被拒 | v2→v3 白名单补上历史 kind `instruction-hint`，批量迁移才能做到 0 拒绝 | 🟢🔵 | `patch-native-code.mjs`（产物） |
 | Gemini 拒绝工具声明 | 仅在发给 Gemini 的请求副本中移除非字符串枚举。其他模型、已存工具声明和示例保留原始约束 | 🟢🔵 | `patch-tool-schema.mjs`（产物） |
-| 会话写锁失效 | Windows 命名信号量改为对**解析符号链接后的真实路径**取哈希；经 junction / subst / 链接的 DSH_HOME 也能互斥 | 🟢🔵 | `patch-session-lock.mjs`（产物） |
+| 会话写锁失效 | Windows 先解析会话目录的真实路径，再生成信号量名称或调用共享文件锁。经目录联接和直接路径打开同一会话时仍然互斥 | 🟢🔵 | `patch-session-lock.mjs`（产物） |
 | 长会话恢复 | 逐条解码并压缩嵌套工具字段，校验时只复用最近一份展开的参数，分段让宿主处理其他请求，保留完整配对检查。之后同步读取时，每份历史最多缓存两个已展开的对象。只读期间保留原始快照，后台激活复核版本后可复用。同一版本合并读取，大文件排队，磁盘历史保持完整。 | 🟢🔵 | `patch-ptc-history.mjs`（产物） |
 | 分时解压 | `DSH_HISTORY_COOPERATIVE=1` 在恢复 Zstandard 日志时，将帧边界的让出检查预算调至 4 毫秒。默认仍为 500 毫秒。 | 🟢🔵 | `patch-ptc-history.mjs`（产物） |
 | 会话历史内存管理 | 共享缓存和读取额度，压缩旧事件，在完整校验后建立翻页索引。 | 🟢🔵 | `patch-ptc-history.mjs`、`patch-lazy-history.mjs` |

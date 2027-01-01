@@ -102,7 +102,7 @@ dsh-desktop/
 
 复用便携版已有的 `portable/patch-native-code.mjs`（P1：native-code 守卫 + v2→v3 白名单），**必须**打在“已构建的 lib”上、且在运行时段打成 tarball 之前。
 
-P1 识别打包器添加的数字后缀，遇到未知的原生构造函数比较时终止构建。P2 只在向 Gemini 分派请求时转换枚举，代理别名由 `DSH_GEMINI_SCHEMA_MODELS` 指定。P4 在父目录缺失时解析最近的现存上级并发出 `DSH_LOCK_PARENT_MISSING`，其他路径错误直接上报。
+P1 识别打包器添加的数字后缀，遇到未知的原生构造函数比较时终止构建。P2 只在向 Gemini 分派请求时转换枚举，代理别名由 `DSH_GEMINI_SCHEMA_MODELS` 指定。P4 仅处理 Windows 会话写锁。旧版在生成信号量名称时解析路径，新版在申请共享文件锁前解析路径，其他文件锁和 POSIX 路径保持原样。父目录缺失时解析最近的现存上级并发出 `DSH_LOCK_PARENT_MISSING`，其他路径错误直接上报。
 
 桌面端会话和配置迁移默认限时 15 分钟和 5 分钟，分别由 `DSH_SESSION_MIGRATION_TIMEOUT_MS` 和 `DSH_PROFILE_MIGRATION_TIMEOUT_MS` 调整。配置按文件写入同目录的临时文件后再重命名。超时或出错不会写入本次成功标记。
 

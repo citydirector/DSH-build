@@ -4,8 +4,10 @@
 // path, and the stock code hashes path.resolve(path) --- a purely lexical spelling. One file reached
 // through two spellings (a linked DSH_HOME, a junction, a subst drive) therefore yields two names and
 // the lock silently stops excluding the second writer. Hash the reparse-point-resolved path instead.
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { countOccurrences } from './lib/apply-edits.mjs'
 
 const PKG = 'dsh-session-persistence-jsonl'
 const MARKER = 'dsh-session-lock-${'
@@ -46,46 +48,82 @@ function candidates(target, depth = 0) {
   return found
 }
 
-function patchFile(file) {
-  const source = readFileSync(file, 'utf8')
-  if (!source.includes(MARKER)) return 'absent'
+// Alpha.2 delegates to a shared FileLock. Resolve only the session lease so unrelated locks
+// retain their own path semantics and older Windows writers still see the same semaphore.
+const LEASE = 'const LEASE_FILENAME = '
+const ACQUIRE = 'const lock = await FileLock.tryAcquire(join(dir, LEASE_FILENAME));'
+const CANONICAL_ACQUIRE = [
+  'const lockPath = join(dir, LEASE_FILENAME);',
+  `const lock = await FileLock.tryAcquire(process.platform === 'win32' ? await canonicalLockPath(lockPath) : lockPath);`,
+].join('\n\t\t')
+
+function patchLease(source, file) {
+  const patched = source.includes('canonicalLockPath')
+  if (source.includes(MARKER) || source.includes(ANCHOR) || countOccurrences(source, LEASE) !== 1 ||
+      !/const LEASE_FILENAME = (['"])session\.lock\1;/.test(source) ||
+      !/import \{ FileLock \} from (['"])@deepseek-ai\/dsh-file-lock\1;/.test(source) ||
+      countOccurrences(source, 'FileLock.tryAcquire(') !== 1 ||
+      countOccurrences(source, patched ? CANONICAL_ACQUIRE : ACQUIRE) !== 1) {
+    throw new Error('session lock surface changed upstream --- review ' + file)
+  }
+  if (patched) {
+    if (source.includes(HELPER + LEASE) && countOccurrences(source, 'canonicalLockPath') === 2) return source
+    throw new Error('partial or outdated session lock patch --- rebuild ' + file)
+  }
+  return source.replace(LEASE, HELPER + LEASE).replace(ACQUIRE, CANONICAL_ACQUIRE)
+}
+
+export function patchSessionLock(source, file = PKG) {
+  if (source.includes('FileLock.tryAcquire(') || source.includes('@deepseek-ai/dsh-file-lock')) {
+    return patchLease(source, file)
+  }
+  if (!source.includes(MARKER)) throw new Error('no session lock surface found in ' + file)
   if (source.split(MARKER).length !== 2 || source.split(ANCHOR).length !== 2) {
     throw new Error('session lock surface changed upstream --- review ' + file)
   }
   if (source.includes('canonicalLockPath')) {
     if (source.includes(HELPER + ANCHOR) && source.includes('update((await canonicalLockPath(path)).toLowerCase())')
-      && !UNPATCHED.test(source)) return 'already'
+      && !UNPATCHED.test(source)) return source
     throw new Error('partial or outdated session lock patch --- rebuild ' + file)
   }
   const unpatched = UNPATCHED.exec(source)
   if (unpatched === null || UNPATCHED.test(source.slice(unpatched.index + unpatched[0].length))) {
     throw new Error('session lock surface changed upstream --- review ' + file)
   }
-  const patched = source
+  return source
     // 只替换 `resolve(path)` 这一段，保留上游自己的引号风格。
     .replace(UNPATCHED, unpatched[0].replace('resolve(path)', '(await canonicalLockPath(path))'))
     .replace(ANCHOR, HELPER + ANCHOR)
-  writeFileSync(file, patched)
-  return 'patched'
+}
+
+export function verifySessionLock(source) {
+  if (patchSessionLock(source) !== source) throw new Error('missing canonical session lock path')
 }
 
 function main() {
   const target = resolve(process.argv[2] ?? '.')
   const dirs = candidates(target)
   if (dirs.length === 0) throw new Error('deployed ' + PKG + ' not found under ' + target)
-  const tally = { patched: 0, already: 0, absent: 0 }
-  for (const dir of dirs) {
+  const changes = new Map()
+  let already = 0
+  for (const dir of new Set(dirs.map(path => realpathSync(path)))) {
+    let matched = false
     for (const name of readdirSync(dir)) {
       if (!/\.(m?js|cjs)$/.test(name)) continue
       const file = join(dir, name)
       if (!statSync(file).isFile()) continue
-      tally[patchFile(file)] += 1
+      const source = readFileSync(file, 'utf8')
+      if (!source.includes(MARKER) && !source.includes('FileLock.tryAcquire(') && !source.includes('@deepseek-ai/dsh-file-lock')) continue
+      if (matched) throw new Error('multiple session lock surfaces in ' + dir)
+      matched = true
+      const patched = patchSessionLock(source, file)
+      if (patched === source) already++
+      else changes.set(file, patched)
     }
+    if (!matched) throw new Error('no session lock surface found under ' + dir)
   }
-  if (tally.patched === 0 && tally.already === 0) {
-    throw new Error('no session lock surface found under ' + dirs.join(', '))
-  }
-  console.log('patch-session-lock: patched=' + tally.patched + ' already=' + tally.already)
+  for (const [file, patched] of changes) writeFileSync(file, patched)
+  console.log('patch-session-lock: patched=' + changes.size + ' already=' + already)
 }
 
-main()
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) main()

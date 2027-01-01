@@ -27,6 +27,7 @@ import { parseAsarBuffer, readAsarFile, walkAsarEntries } from './asar-format.mj
 // 内置预设引用的插件行：包、入口、@deepseek-ai 依赖闭包都得在运行时段里（与便携版 / npm 同一份判据）
 import { asarAccessor, checkPresetRows } from './check-preset-rows.mjs'
 import { verifyHistory } from './patch-ptc-history.mjs'
+import { verifySessionLock } from './patch-session-lock.mjs'
 import { verifyPluginBoot } from './patch-desktop-plugin-boot.mjs'
 import { verifyStartup } from './patch-desktop-startup.mjs'
 import { verifyPrompt } from './patch-desktop-prompt.mjs'
@@ -216,7 +217,8 @@ function main() {
     const lockSource = existsSync(join(unpackedRoot, lockEntry))
       ? readFileSync(join(unpackedRoot, lockEntry), 'utf8')
       : readAsarFile(readFileSync(asarPath), lockEntry).toString('utf8')
-    check(lockSource.includes('await canonicalLockPath(path)') && lockSource.includes('DSH_LOCK_PARENT_MISSING'), 'runtime: session lock name hashes the canonical path')
+    verifySessionLock(lockSource)
+    notes.push('ok   runtime: session lock name hashes the canonical path')
   } catch (error) {
     problems.push(`FAIL session lock surface — ${error instanceof Error ? error.message : String(error)}`)
   }
