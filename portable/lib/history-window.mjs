@@ -26,64 +26,101 @@ export async function readStoredWindow(store, id, spec, signal, api) {
   signal.throwIfAborted()
   const source = await store.stat(id, { signal })
   const header = source?.header
+  // stat reports compressed bytes. The managed pool can admit a smaller cold log
+  // alongside a full restore while keeping small, cheap native openings.
+  const minBytes = (api.pool ? 2 : 8) * 1024 * 1024
   if (!header || source.formatStatus !== 'current' || source.location?.kind !== 'jsonl' || header.id !== id ||
       header.version !== 4 || !header.cwd || header.origin !== undefined || header.isSeeded !== false ||
       header.parentSession !== undefined || header.delegationDepth !== 0 || !Number.isSafeInteger(source.sizeBytes) ||
-      source.sizeBytes < 8 * 1024 * 1024 || store.locate(header).path !== source.location.path || busy()) return null
+      source.sizeBytes < minBytes || store.locate(header).path !== source.location.path || busy()) return null
   const revision = api.token(id, source.revision)
   if (spec.beforeSeq !== undefined && spec.dshTail !== revision) return null
-  const path = source.location.path
-  const unchanged = info => info.isFile() && api.fileRevision(info) === source.revision && !busy()
-  if (!unchanged(await api.lstat(path, { bigint: true }))) return null
-  const handle = await api.open(path, 'r')
-  try {
-    if (!unchanged(await handle.stat({ bigint: true }))) return null
-    const head = await api.readHeader(handle, signal)
-    if (!api.sameHeader(header, head)) return null
-    let remainingSources = 262144
-    // Only retain frame offsets. Re-enter the boundary frame if a page split it.
-    // A different revision, cursor, or provider cannot reuse this position.
-    const positions = api.positions
-    const prior = spec.beforeSeq === undefined ? undefined : positions?.get(revision + ":" + spec.beforeSeq)
-    const resume = prior && prior.cursor === spec.throughSeq ? prior : undefined
-    let nextPosition
-    const page = await api.readTail({
-      handle, size: resume?.size ?? source.sizeBytes, signal, beforeSeq: spec.beforeSeq, maxMessages: spec.maxMessages,
-      boundary(size, seq) { nextPosition = { size, seq } },
-      turnWindow: spec.turnWindow, parseFrames: api.scanZstdFrames, deadlineMs: 1500,
-      decodeFrame(bytes) {
-        if (!(bytes[4] & 4)) throw new Error('Missing frame checksum')
-        return api.decompress(bytes, { maxOutputLength: 24 * 1024 * 1024 })
-      },
-      decodeRow(line) {
-        const event = api.decode(line)
-        remainingSources -= event.sourceEventSeqs?.length ?? 0
-        if (remainingSources < 0) throw new Error('Excessive source references')
-        return event
-      },
-    })
+  // A 64 MiB host must fit a 32 MiB restore, one page and a separate
+  // indexed frame read without evicting the index being published.
+  const workBytes = api.pool && Math.min(128 * 1024 * 1024, Math.floor(api.pool.limit / 4))
+  const readPage = async () => {
     signal.throwIfAborted()
-    if (!page?.events.length || !Number.isSafeInteger(page.throughSeq) || page.throughSeq < 0 ||
-        (resume ? page.throughSeq !== resume.seq : spec.throughSeq !== undefined && page.throughSeq !== spec.throughSeq) ||
-        !unchanged(await handle.stat({ bigint: true })) || !unchanged(await api.lstat(path, { bigint: true }))) return null
-    const cursor = resume?.cursor ?? page.throughSeq
-    const end = spec.beforeSeq ?? cursor + 1
-    const base = end - page.events.length
-    if (base < 0 || end > page.throughSeq + 1 || page.hasMore !== (base > 0) ||
-        page.events.some((event, offset) => event.seq !== base + offset)) return null
-    // Unfinished turns require the persisted service's synthetic closers. Only a proven
-    // closed tail may be browsed. Older pages share the opening's exact revision.
-    if (spec.beforeSeq === undefined && page.events.findLast(e => e.type === 'turn/start' || e.type === 'turn/end')?.type !== 'turn/end') return null
-    if (base > 0 && positions && nextPosition) {
-      const key = revision + ":" + base
-      positions.delete(key)
-      positions.set(key, { ...nextPosition, cursor })
-      if (positions.size > 128) positions.delete(positions.keys().next().value)
+    const path = source.location.path
+    const unchanged = info => info.isFile() && api.fileRevision(info) === source.revision && !busy()
+    if (!unchanged(await api.lstat(path, { bigint: true }))) return null
+    signal.throwIfAborted()
+    const handle = await api.open(path, 'r')
+    try {
+      if (!unchanged(await handle.stat({ bigint: true }))) return null
+      const head = await api.readHeader(handle, signal)
+      if (!api.sameHeader(header, head)) return null
+      let remainingSources = 262144
+      // Only retain frame offsets. Re-enter the boundary frame if a page split it.
+      // A different revision, cursor, or provider cannot reuse this position.
+      const positions = api.positions
+      // A recorded frame boundary can serve any page ending at or below its last sequence.
+      // Take the lowest usable one so a seek resumes there instead of rescanning the file tail.
+      let resume
+      if (spec.beforeSeq !== undefined && positions) {
+        const prefix = revision + ":"
+        for (const [key, entry] of positions) {
+          if (!key.startsWith(prefix) || !entry || entry.cursor !== spec.throughSeq) continue
+          if (!Number.isSafeInteger(entry.size) || entry.size <= 0 || entry.size > source.sizeBytes) continue
+          if (!Number.isSafeInteger(entry.seq) || entry.seq < spec.beforeSeq - 1) continue
+          if (!resume || entry.size < resume.size) resume = entry
+        }
+      }
+      // Seek straight to the boundary frame even if the previous page position
+      // was evicted. The original reverse reader handles earlier frames in bulk.
+      let nextPosition
+      const identity = { id, path, revision: source.revision, size: source.sizeBytes }
+      const count = api.disk?.count(identity)
+      const endSeq = spec.beforeSeq ?? count
+      let firstFrame
+      if (count && endSeq > 0 && endSeq <= count &&
+          (spec.beforeSeq === undefined || spec.throughSeq === count - 1)) {
+        firstFrame = await api.disk.readFrame(identity, endSeq - 1, signal)
+        if (firstFrame && !busy()) {
+          resume = { size: firstFrame.end, seq: firstFrame.first + firstFrame.count - 1, cursor: count - 1 }
+        } else firstFrame = undefined
+      }
+      if (busy()) return null
+      const page = await api.readTail({
+        firstFrame, workBytes,
+        handle, size: resume?.size ?? source.sizeBytes, signal, beforeSeq: spec.beforeSeq, maxMessages: spec.maxMessages,
+        boundary(size, seq) { nextPosition = { size, seq } },
+        turnWindow: spec.turnWindow, parseFrames: api.scanZstdFrames, deadlineMs: 1500,
+        decodeFrame(bytes) {
+          if (!(bytes[4] & 4)) throw new Error('Missing frame checksum')
+          return api.decompress(bytes, { maxOutputLength: Math.min(24 * 1024 * 1024, workBytes ?? Infinity) })
+        },
+        decodeRow(line) {
+          const event = api.decode(line)
+          remainingSources -= event.sourceEventSeqs?.length ?? 0
+          if (remainingSources < 0) throw new Error('Excessive source references')
+          return event
+        },
+      })
+      signal.throwIfAborted()
+      if (!page?.events.length || !Number.isSafeInteger(page.throughSeq) || page.throughSeq < 0 ||
+          (resume ? page.throughSeq !== resume.seq : spec.throughSeq !== undefined && page.throughSeq !== spec.throughSeq) ||
+          !unchanged(await handle.stat({ bigint: true })) || !unchanged(await api.lstat(path, { bigint: true }))) return null
+      signal.throwIfAborted()
+      const cursor = resume?.cursor ?? page.throughSeq
+      const end = spec.beforeSeq ?? cursor + 1
+      const base = end - page.events.length
+      if (base < 0 || end > page.throughSeq + 1 || page.hasMore !== (base > 0) ||
+          page.events.some((event, offset) => event.seq !== base + offset)) return null
+      // Unfinished turns require the persisted service's synthetic closers. Only a proven
+      // closed tail may be browsed. Older pages share the opening's exact revision.
+      if (spec.beforeSeq === undefined && page.events.findLast(e => e.type === 'turn/start' || e.type === 'turn/end')?.type !== 'turn/end') return null
+      if (base > 0 && positions && nextPosition) {
+        const key = revision + ":" + base
+        positions.delete(key)
+        positions.set(key, { ...nextPosition, cursor })
+        if (positions.size > 128) positions.delete(positions.keys().next().value)
+      }
+      return { ...page, throughSeq: cursor, header, inheritedEventCount: 0, revision }
+    } finally {
+      await handle.close()
     }
-    return { ...page, throughSeq: cursor, header, inheritedEventCount: 0, revision }
-  } finally {
-    await handle.close()
   }
+  return api.pool ? api.pool.run(workBytes, signal, readPage) : readPage()
 }
 
 export async function readHistoryHeader(handle, signal, scan, decompress, parse) {

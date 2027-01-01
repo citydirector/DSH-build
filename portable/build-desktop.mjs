@@ -15,6 +15,7 @@ import { spawnSync } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { patchUbjsFile } from './patch-desktop-computer-use.mjs'
+import { performanceLaunchers } from './patch-desktop-performance.mjs'
 import { verifyDesktopHelper } from './cua-helper.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -84,6 +85,7 @@ function smokePluginRefresh() {
 
 /** pnpm 的调用方式：CI 上没有 pnpm.exe/.cmd 的扩展名解析，必须经 shell（或直接用 JS 入口）。 */
 function pnpmInvocation(args) {
+  args = ['--pm-on-fail=ignore', ...args]
   const entry = process.env.DSH_DESKTOP_PNPM ?? process.env.npm_execpath
   if (entry !== undefined && entry !== '' && /\.[cm]?js$/iu.test(entry)) {
     return { command: process.execPath, args: [entry, ...args], shell: false }
@@ -157,7 +159,8 @@ function main() {
   run('patch', process.execPath, [join(HERE, 'patch-desktop-portable.mjs'), SOURCE])
   run('patch', process.execPath, [join(HERE, 'patch-desktop-welcome-retry.mjs'), SOURCE])
   run('patch', process.execPath, [join(HERE, 'patch-recovery-card.mjs'), SOURCE])
-  run('patch', process.execPath, [join(HERE, 'patch-lazy-client.mjs'), SOURCE])
+  run('patch', process.execPath, [join(HERE, 'patch-lazy-client.mjs'), SOURCE, '--desktop'])
+  run('patch', process.execPath, [join(HERE, 'patch-desktop-performance.mjs'), SOURCE])
   run('patch', process.execPath, [join(HERE, 'patch-desktop-toolchain.mjs'), SOURCE])
   run('patch', process.execPath, [join(HERE, 'patch-desktop-runtime-patch.mjs'), SOURCE])
   run('patch', process.execPath, [join(HERE, 'patch-desktop-computer-use.mjs'), SOURCE])
@@ -214,6 +217,12 @@ function main() {
   // P5 targets Host JS only, after compilation and before runtime packaging.
   run('P5', process.execPath, [join(HERE, 'patch-ptc-history.mjs'), SOURCE])
   run('P6', process.execPath, [join(HERE, 'patch-lazy-history.mjs'), SOURCE])
+  run('P7', process.execPath, [join(HERE, 'patch-desktop-plugin-boot.mjs'), SOURCE])
+  run('P8', process.execPath, [join(HERE, 'patch-desktop-startup.mjs'), SOURCE])
+  run('P9', process.execPath, [join(HERE, 'patch-desktop-persistence.mjs'), SOURCE])
+  run('P10', process.execPath, [join(HERE, 'patch-desktop-prompt.mjs'), SOURCE])
+  run('P11', process.execPath, [join(HERE, 'patch-desktop-managed.mjs'), SOURCE])
+  run('P12', process.execPath, [join(HERE, 'patch-desktop-trial.mjs'), SOURCE])
   // P1 会改动个别客户端产物（如 packages/api/session-controller/lib/client.js），
   // 而客户端构建记录是 build:official 结束时算的；在其后重算，release:pack 的摘要校验才看得到真实产物。
   log('3b/7', 'refreshing the client build record after P1')
@@ -261,6 +270,7 @@ function main() {
   } else {
     writeFileSync(join(STAGE, 'GLUE'), buildGlue + '\n')
   }
+  for (const [name, script] of performanceLaunchers(TAG, buildGlue)) writeFileSync(join(STAGE, name), script)
   writeFileSync(join(STAGE, 'update.json'), JSON.stringify({
     kind: 'desktop',
     repo: 'citydirector/DSH-build',

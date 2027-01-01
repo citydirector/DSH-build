@@ -1,0 +1,37 @@
+/* Restrained native settings layout. Use the shared theme for both color schemes. */
+.settings, .row, .footer { display: grid; min-width: 0; gap: 12px; font-size: 14px; line-height: 1.5; }
+.settings, .row { padding: 16px 0; }
+.modes { width: 100%; box-sizing: border-box; }
+.modes button { min-width: 0; padding-inline: 4px; }
+.help, .notice, .states, .variable { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 1.6; }
+.notice { color: var(--dsw-alias-state-business-primary); }
+.base, .heading, .states, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; }
+.base { margin-top: 12px; }
+.base label, .base input { cursor: pointer; vertical-align: middle; }
+.summary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 0; padding-top: 12px; }
+.summary, .group + .group, .row { border-top: 0.5px solid var(--dsw-alias-border-l2); }
+.summary dt, .group summary span { font-size: 13px; color: var(--dsw-alias-label-secondary); }
+.summary dd { margin: 3px 0 0; font-weight: 500; }
+.group summary { cursor: pointer; padding: 14px 0; font-size: 14px; line-height: 22px; }
+.group summary span { float: inline-end; font-variant-numeric: tabular-nums; }
+.group summary::marker { color: var(--dsw-alias-label-secondary); }
+.heading { justify-content: space-between; font-weight: 500; }
+.row { gap: 6px; }
+.variable { overflow-wrap: anywhere; font-size: 12px; user-select: text; }
+.states { gap: 4px 18px; }
+.choices { display: inline-flex; flex-wrap: wrap; padding: 3px; gap: 2px; font-weight: 400;
+  background: var(--dsw-alias-interactive-bg-hover); border-radius: var(--dsw-radius-md); }
+.choices label { position: relative; cursor: pointer; }
+.choices input { position: absolute; inset: 0; margin: 0; opacity: 0; width: 100%; height: 100%; cursor: inherit; }
+.choices span { display: block; padding: 5px 9px; font-size: 13px; color: var(--dsw-alias-label-secondary);
+  border-radius: var(--dsw-radius-sm); }
+.choices input:checked + span { background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary);
+  box-shadow: var(--dsw-elevation-soft); font-weight: 500; }
+.choices input:disabled + span { opacity: 0.6; }
+.choices input:focus-visible + span, .group summary:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-alias-state-business-primary); outline-offset: 2px; }
+.footer { gap: 8px; }
+.footer > :empty { display: none; }
+.actions { gap: 8px; justify-content: flex-end; }
+.actions > :first-child { margin-inline-end: auto; }
+@media (forced-colors: active) { .choices input:checked + span { outline: 1px solid Highlight; } }

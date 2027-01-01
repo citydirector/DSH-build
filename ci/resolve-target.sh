@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # check job：解析通道 + 目标上游提交 + 胶水指纹 + 跳过判定，写进 $GITHUB_OUTPUT。
 # 工作目录必须是上游 deepseek-harness 的 master 检出（dev 通道读它的 HEAD）。
-# 输入（env）：REF_NAME, EVENT_NAME, INPUT_CHANNEL, BUILD_SHA（本仓库 github.sha）, GH_TOKEN, GITHUB_REPOSITORY
+# 输入（env）：REF_NAME, EVENT_NAME, INPUT_CHANNEL, BUILD_SHA（本仓库 github.sha）, GH_TOKEN, GITHUB_REPOSITORY, TRIAL_UPSTREAM_TAG（仅手动试用）
 set -eo pipefail
 
 channel=dev
@@ -22,7 +22,22 @@ esac
 echo "channel=$channel" >> "$GITHUB_OUTPUT"
 echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
 
-if [ "$channel" = "main" ]; then
+if [ -n "${TRIAL_UPSTREAM_TAG:-}" ]; then
+  if [ "$channel" != trial ] || [ "$EVENT_NAME" != workflow_dispatch ]; then
+    echo "::error::An upstream tag is only allowed for a manual trial build"
+    exit 1
+  fi
+  if [[ ! "$TRIAL_UPSTREAM_TAG" =~ ^dsh-v[0-9]+[.][0-9]+[.][0-9]+(-(alpha|beta|rc)[.][0-9]+)?$ ]]; then
+    echo "::error::Invalid DSH release tag"
+    exit 1
+  fi
+  sha="$(gh api "repos/deepseek-ai/deepseek-harness/commits/refs/tags/$TRIAL_UPSTREAM_TAG" --jq .sha)"
+  if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "::error::Expected a single upstream commit for the release tag"
+    exit 1
+  fi
+  echo "Trial target $TRIAL_UPSTREAM_TAG at $sha"
+elif [ "$channel" = "main" ]; then
   # 稳定通道：钉在 portable/upstream.pin 上（按 BUILD_SHA 用 API 读，与本次触发的提交严格一致）
   sha="$(gh api "repos/$GITHUB_REPOSITORY/contents/portable/upstream.pin?ref=$BUILD_SHA" \
          --jq '.content' | base64 -d | tr -d '[:space:]')"

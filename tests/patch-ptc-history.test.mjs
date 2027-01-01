@@ -6,6 +6,40 @@ import { tmpdir } from 'node:os'
 import { serialize } from 'node:v8'
 import { dshBuildPtcHistory, dshBuildScanner, patchHistory, patchText, verifyHistory } from '../portable/patch-ptc-history.mjs'
 
+const seedFixture = `
+function acceptSeedEvents(seed, mode, log) {
+  for (const [index, source] of seed.entries()) {
+    const snapshot = validateSeedEvent(source, index, mode);
+    log.push(snapshot)
+  }
+}
+function validateSeedEvent(event, index) {
+  if (event.seq !== index) throw Error("bad seed " + index)
+  return event
+}
+function checkSessionLog(id, header, seed, inheritedEventCount, mode) {
+  const events = []
+  if (header.bad) throw Error("bad header")
+  if (seed !== void 0) acceptSeedEvents(seed, mode, events);
+  if (inheritedEventCount > events.length) throw Error("bad cut")
+  return { header, events, inheritedEventCount }
+}
+function openTurnClosers(events, cause) {
+  const seen = []
+  const recovery = { observe(event) { seen.push(event.seq) } }
+  for (const event of events) {
+		recovery.observe(event);
+  }
+  return { seen, cause }
+}
+function interruptedTurnClosers(events) {
+  return openTurnClosers(events, { kind: "interrupted" });
+}
+export { checkSessionLog, interruptedTurnClosers }`
+const loopFixture = `async function setup(ctx, data, resume, signal) {
+  return SessionPreparation.create(ctx.sessions.prepare(data, { mode: resume ? "restore" : "create" }))
+}`
+
 const live = `
 function deepFreeze(value) {
   if (value && typeof value === 'object') Object.values(Object.freeze(value)).forEach(deepFreeze)
@@ -18,6 +52,12 @@ function createAppendEvent(snapshot, seq) {
 }
 var Session = class Session {
   log = []
+  constructor(data = { snapshotEvents: () => [] }, projections = []) {
+    this.surfaceManager = new SurfaceManager(this.log, SessionLogOffset(0), projections);
+		replaySurfaceEvents(data.snapshotEvents(), this.log, this.surfaceManager);
+    this.data = data
+    this.firstLiveSeq = SessionLogOffset(this.log.length);
+  }
   append(snapshot) {
     const event = createAppendEvent(snapshot, SessionSeq(this.log.length));
     this.log.push(event)
@@ -30,7 +70,30 @@ var Session = class Session {
     return events
   }
 }
-export { Session }`
+function replaySurfaceEvents(events, log, surface) {
+  for (const [index, event] of events.entries()) {
+    replaySurfaceEvent(event, index, surface);
+    log.push(event)
+  }
+}
+function replaySurfaceEvent(event, index, surface) { surface.validateNext(event, index) }
+function validateSessionLog(header, events, inheritedEventCount, eventState, projections = []) {
+  const log = []
+  replaySurfaceEvents(events, log, new SurfaceManager(log, 0, projections))
+}
+const SessionLogOffset = n => n
+class SurfaceManager {
+  constructor(log, offset, projections) { this.log = log; this.projections = projections }
+  validateNext(e) { if (e.fail) throw Error("bad surface") }
+}
+class SessionPreparation {}
+class Service {}
+var SessionStore = class extends Service {
+  store = new Map()
+  projections = []
+  prepare(data) { return new Session(data, this.projections) }
+}
+export { Session, SessionStore, SessionPreparation, validateSessionLog }`
 const v4 = `
 var Relationships = class {
 	orphanCompactions = /* @__PURE__ */ new Set();
@@ -63,6 +126,15 @@ function assertReleasedV4Relationships(artifact, knownEventTypes) {
 }
 function assertV4DeveloperData(event) { if (event.bad) throw Error('invalid row') }
 export { assertReleasedV4Relationships }`
+const validation = `function validateStoredEvents(meta, events, location) {
+	for (const event of events) {
+    if (event.bad) throw Error('bad type')
+  }
+  for (const [index, event] of events.entries()) events[index] = adoptSessionEvent(event);
+  return events
+}
+const adoptSessionEvent = event => { if (event.fail) throw Error('bad row'); return event }
+export { validateStoredEvents }`
 const cold = `
 import { scheduler } from 'node:timers/promises'
 import { assertReleasedV4Relationships, assertV4RowAdmission, historicalChildCatalogSource } from '@deepseek-ai/dsh-session-format-v3-to-v4';
@@ -71,6 +143,22 @@ function scanLog(buffer) {
   return scanner.finish();
 }
 const COLD_LOG_MEMO_MAX_ENTRIES = 2
+const ZSTD_DECODE_YIELD_INTERVAL_MS = 500;
+export const trace = { decoded: [], decoders: 0, closed: 0, finished: 0 }
+function createZstdFrameDecoder() {
+  trace.decoders++
+  return {
+    *decode(buffer, frames) {
+      for (const frame of frames) {
+        trace.decoded.push(frame)
+        trace.onFrame?.(frame)
+        yield frame
+      }
+    },
+    close() { trace.closed++ }
+  }
+}
+const scanZstdFrames = frames => ({ frames })
 const KNOWN_SESSION_EVENT_TYPES = new Set()
 class Scanner {
   constructor(parsed) {
@@ -95,6 +183,7 @@ let info = { size: 8, revision: 1 }
 const stat = async () => info
 const readStableJsonlFile = async () => ({ identity: info, bytes: Buffer.alloc(1) })
 class Backend {
+  async write(batch) { await this.persist(batch); this.state.cursor += batch.length; }
   coldLogMemo = /* @__PURE__ */ new Map();
   calls = 0
   async open(id, selected, signal) {
@@ -143,33 +232,49 @@ class Backend {
 		const { frames, tornStart } = scanZstdFrames(buffer);
 		signal?.throwIfAborted();
 		if (frames.length === 0) throw Error('missing header')
-    const decodedFrames = frames.values()
-    const SessionLogScanner = class {
-      constructor(header) { this.data = [header] }
-      checkpoint() { return this.data }
-      write() {}
-      async finishAsync() { return this.data }
-    }
-    const headerFrame = decodedFrames.next();
+    const decoder = createZstdFrameDecoder();
+    let yieldDeadline = performance.now() + ZSTD_DECODE_YIELD_INTERVAL_MS;
+    try {
+      const decodedFrames = decoder.decode(buffer, frames);
+      const SessionLogScanner = class {
+        constructor(header) { this.data = [header] }
+        checkpoint() { return this.data }
+        write(frame) { if (!Buffer.isBuffer(frame)) this.data.push(frame) }
+        async finishAsync() { trace.finished++; return this.data }
+      }
+      const headerFrame = decodedFrames.next();
 			const scanner = new SessionLogScanner(headerFrame.value);
 			let remainingFrames = frames.length - 1;
-    for (const frame of decodedFrames) scanner.data.push(frame)
-    const complete = scanner.checkpoint();
-    if (!complete.length) throw Error('empty frame list')
-    if (tornStart === void 0) {
+			for (const plaintext of decodedFrames) {
+				signal?.throwIfAborted();
+				scanner.write(plaintext);
+				remainingFrames -= 1;
+				if (remainingFrames > 0 && performance.now() >= yieldDeadline) {
+					await scheduler.yield();
+					signal?.throwIfAborted();
+					yieldDeadline = performance.now() + ZSTD_DECODE_YIELD_INTERVAL_MS;
+				}
+			}
+			signal?.throwIfAborted();
+      const complete = scanner.checkpoint();
+      if (!complete.length) throw Error('empty frame list')
+      if (tornStart === void 0) {
 				const prefix = scanner.finish();
-      return { complete: prefix }
-    }
-    const recoveredPlaintext = buffer.subarray(tornStart)
-    scanner.write(recoveredPlaintext);
+        return { complete: prefix }
+      }
+      const recoveredPlaintext = buffer.subarray(tornStart)
+      scanner.write(recoveredPlaintext);
 			const prefix = scanner.finish();
-    return { complete: prefix, tornTruncateTo: tornStart, tail: buffer.subarray(tornStart) }
+      return { complete: prefix, tornTruncateTo: tornStart, tail: buffer.subarray(tornStart) }
+    } finally { decoder.close() }
   }
   async decodeStoredLog(path, expectedId, buffer, revision, signal) {
     this.calls++
     let parsed
     if (this.compression === "zstd") parsed = await this.readZstdPrefix(buffer, signal);
     if (this.compression === "plain") parsed = scanLog(buffer);
+    const validateStoredEvents = () => {}
+    if (parsed?.events) { validateStoredEvents(parsed.meta, parsed.events, location); }
     const events = parsed?.complete ?? []
     const stored = { events, revision, status: 'current' }
     this.memoizeStoredLog(expectedId, stored);
@@ -199,6 +304,27 @@ function freezeStoredEvents(events) {
 }
 export { freezeStoredEvents }`
 const persisted = `
+class Fixture {
+  async writer(id, handle, read, signal) {
+    const closers = interruptedTurnClosers(read.events);
+    const log = checkSessionLog(id, structuredClone(handle.header), [...read.events, ...closers], handle.inheritedEventCount, read.eventState);
+    return new PersistedSessionData(log, this, {
+				handle,
+				storedCount: log.events.length
+			});
+  }
+  async reader(id, handle, read, signal) {
+    const stored = read.events
+    const events = [...stored, ...interruptedTurnClosers(stored)];
+    let log
+    try {
+      log = checkSessionLog(id, structuredClone(handle.header), events, handle.inheritedEventCount, read.eventState);
+      validateSessionLog(log.header, log.events, log.inheritedEventCount, read.eventState, this.ctx.get("sessions")?.messageProjections);
+    } catch (error) {
+      throw new HarnessError(error instanceof Error ? error.message : "unknown error", SESSION_DATA_CORRUPT, { cause: error });
+    }
+  }
+}
 class ReadonlyArraySessionData {}
 var ReadonlyPersistedSessionData = class extends ReadonlyArraySessionData {
   constructor(log) { super(); this.events = log.events }
@@ -315,6 +441,70 @@ for (const [kind, code, anchors] of [
   })
 }
 
+for (const [kind, sample, anchor, marker] of [
+  ['seed', seedFixture, 'acceptSeedEvents(seed, mode, log)', 'function* dshCheckSeed'],
+  ['loop', loopFixture, 'SessionPreparation.create(', 'await SessionPreparation.dshResume'],
+  ['persisted', persisted, 'const closers = interruptedTurnClosers(read.events)', 'dshWriters.add'],
+]) {
+  test(`${kind} checks both quote styles and rejects changed replay call sites`, () => {
+    for (const input of [sample, sample.replaceAll('"', "'")]) {
+      const built = patchText(input, kind)
+      assert.equal(patchText(built, kind), built)
+      assert.throws(() => patchText(input.replace(anchor, "missing"), kind))
+      assert.throws(() => patchText(input + input, kind))
+      assert.throws(() => patchText(built.replace(marker, "incomplete"), kind))
+    }
+  })
+}
+
+test('seed and recovery steps preserve return values and first validation failure', async () => {
+  const { dshDrive } = await import('../portable/lib/history-replay.mjs')
+  const mod = await load(patchText(seedFixture, 'seed'))
+  const ok = Array.from({ length: 32 }, (_, seq) => ({ seq }))
+  for (const [fn, args] of [[mod.interruptedTurnClosers, [ok]], [mod.checkSessionLog, [1, {}, ok, 3]]]) {
+    assert.deepEqual(await dshDrive(fn.dshSteps(...args), () => {}), fn(...args))
+  }
+  for (const [header, expected] of [[{ bad: true }, /bad header/], [{}, /bad seed 0/]]) {
+    const inputs = [1, header, [{ seq: 1 }], 10]
+    assert.throws(() => mod.checkSessionLog(...inputs), expected)
+    await assert.rejects(dshDrive(mod.checkSessionLog.dshSteps(...inputs), () => {}), expected)
+  }
+})
+
+test('a cancelled slice closes its iterator before the next event', async () => {
+  const { dshDrive } = await import('../portable/lib/history-replay.mjs')
+  let count = 0, closed = false, checks = 0
+  function* events() {
+    try { while (true) { count++; yield } } finally { closed = true }
+  }
+  await assert.rejects(dshDrive(events(), () => {
+    if (++checks === 2) throw Error('cancelled')
+  }), /cancelled/)
+  assert.ok(count > 0 && closed)
+})
+
+test('a staged restore adopts the checked log once and rejects a projection change', async () => {
+  const built = patchText(live, 'live').replace('const dshPool = dshHistoryPool();', 'const dshPool = {};')
+  const { SessionPreparation, SessionStore, validateSessionLog } = await load(built)
+  const sessions = new SessionStore()
+  sessions[Symbol.for('cordis.original')] = sessions
+  const events = Object.freeze([{ seq: 0 }, { seq: 1 }])
+  let snapshots = 0
+  const data = { header: { id: 1 }, snapshotEvents() { snapshots++; return events } }
+  validateSessionLog.dshWriters.add(data)
+  const session = await SessionPreparation.dshResume({ sessions }, data, () => {})
+  assert.equal(snapshots, 2)
+  assert.equal(session.surfaceManager.log, session.log)
+  assert.deepEqual(session.log, events)
+  assert.equal(validateSessionLog.dshWriters.has(data), false)
+  validateSessionLog.dshWriters.add(data)
+  await assert.rejects(SessionPreparation.dshResume({ sessions }, data, () => {
+    sessions.projections.push({})
+  }), /projections changed/)
+  assert.equal(sessions.store.size, 0)
+  assert.equal(validateSessionLog.dshWriters.has(data), false)
+})
+
 test('both built layouts are checked before writes and the smoke detects lost edits', t => {
   const root = mkdtempSync(join(tmpdir(), 'ptc-test-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
@@ -328,18 +518,25 @@ test('both built layouts are checked before writes and the smoke detects lost ed
     const p = path('session', 'session-data-persisted')
     const f = path('session', 'session-format')
     const v = path('session', 'session-format-v3-to-v4')
-    mkdirSync(path('core', 'session'), { recursive: true })
-    for (const dir of [a, b, c, d, f, v, p]) mkdirSync(dir, { recursive: true })
+    const core = path('core', 'session')
+    const loop = path('core', 'agent-loop')
+    for (const dir of [a, b, c, d, f, v, p, core, loop]) mkdirSync(dir, { recursive: true })
     const file = dir => join(dir, 'index.js')
-    writeFileSync(file(a), live)
+    const original = a === core ? seedFixture + '\n' + live : live
+    writeFileSync(file(core), seedFixture)
+    writeFileSync(file(loop), loopFixture)
+    writeFileSync(file(a), original)
     writeFileSync(file(v), v4)
     writeFileSync(file(c), query)
+    const check = path('session', 'session-persistence')
+    mkdirSync(check, { recursive: true })
     writeFileSync(file(p), persisted)
     writeFileSync(file(d), resume)
+    writeFileSync(file(check), validation)
     writeFileSync(file(f), format)
     writeFileSync(file(b), cold.replace('for (const event of events)', 'changed'))
     assert.throws(() => patchHistory(base), /expected exactly 1 occurrence.*found 0/)
-    assert.equal(readFileSync(file(a), 'utf8'), live)
+    assert.equal(readFileSync(file(a), 'utf8'), original)
     writeFileSync(file(b), cold)
     writeFileSync(file(d), resume.replace('policy:', 'changed:'))
     assert.throws(() => patchHistory(base), /resume|recovery/)
@@ -349,11 +546,11 @@ test('both built layouts are checked before writes and the smoke detects lost ed
     assert.throws(() => patchHistory(base), /v4/)
     assert.equal(readFileSync(file(b), 'utf8'), cold)
     writeFileSync(file(v), v4)
-    assert.equal(patchHistory(base), 6)
+    assert.equal(patchHistory(base), a === core ? 8 : 9)
     assert.equal(patchHistory(base), 0)
     const access = { exists: () => mode !== 'legacy', read: name => readFileSync(file(
-      name.includes('persisted') ? p : name.includes('jsonl') ? b : name.includes('query') ? c : name.includes('resume') ? d
-        : name.includes('v3-to-v4') ? v : name.includes('format') ? f : a), 'utf8') }
+      name.includes('agent-loop') ? loop : name.includes('session/lib') ? core : name.includes('persisted') ? p : name.includes('jsonl') ? b : name.includes('query') ? c : name.includes('resume') ? d
+        : name.includes('v3-to-v4') ? v : name.includes('format') ? f : name.includes('session-persistence') ? check : a), 'utf8') }
     verifyHistory(access)
     const patchedV4 = readFileSync(file(v), 'utf8')
     writeFileSync(file(v), v4)
@@ -362,8 +559,8 @@ test('both built layouts are checked before writes and the smoke detects lost ed
     writeFileSync(file(f), format.replace('this.decoder', 'other'))
     assert.throws(() => verifyHistory(access), /collector/)
     writeFileSync(file(f), format)
-    writeFileSync(file(a), live)
-    assert.throws(() => verifyHistory(access), /missing live/)
+    writeFileSync(file(a), original)
+    assert.throws(() => verifyHistory(access), a === core ? /missing seed/ : /missing live/)
   }
 })
 
@@ -634,6 +831,82 @@ test('async and synchronous finish both reject a mismatched pair; plain restore 
   const backend = Object.assign(new Backend(), { compression: 'plain' })
   await assert.rejects(backend.decodeStoredLog('path', 'id', corrupt(), 1), assert.AssertionError)
   assert.equal(backend.coldLogMemo.get('id'), undefined)
+})
+
+test('frame scheduling rejects missing, duplicate and disconnected deadlines', () => {
+  const budget = 'const ZSTD_DECODE_YIELD_INTERVAL_MS = 500;'
+  assert.throws(() => patchText(cold.replace(budget, ''), 'cold'), /cooperative frame budget.*found 0/)
+  assert.throws(() => patchText(cold + budget, 'cold'), /cooperative frame budget.*found 2/)
+  for (const source of [cold, patchText(cold, 'cold')]) {
+    for (const anchor of ['let yieldDeadline', 'performance.now() >= yieldDeadline', 'await scheduler.yield();',
+      'yieldDeadline = performance.now() + ZSTD_DECODE_YIELD_INTERVAL_MS;']) {
+      assert.throws(() => patchText(source.replace(anchor, 'changed'), 'cold'), /frame scheduling/)
+    }
+    const pause = 'await scheduler.yield();\n\t\t\t\t\tsignal?.throwIfAborted();'
+    assert.throws(() => patchText(source.replace(pause, 'await scheduler.yield();'), 'cold'), /cancellation/)
+  }
+  const quoted = cold.replaceAll("'", '"')
+  const patched = patchText(quoted, 'cold')
+  assert.equal(patchText(patched, 'cold'), patched)
+  assert.throws(() => patchText(patched.replace('DSH_HISTORY_COOPERATIVE', 'other'), 'cold'), /partial/)
+})
+
+// Isolate the environment, clock and scheduler inside the fixture module.
+async function frameBackend(flag, onPause) {
+  const source = patchText(cold, 'cold').replace("import { scheduler } from 'node:timers/promises'", [
+    `const process = { env: { DSH_HISTORY_COOPERATIVE: ${JSON.stringify(flag)} } }`,
+    'const performance = { now: () => trace.now }',
+    'const scheduler = { async yield() { trace.pause() } }',
+  ].join('\n'))
+  const { Backend, trace } = await load(source)
+  const pauses = []
+  Object.assign(trace, { now: 0, decoded: [], decoders: 0, closed: 0, finished: 0,
+    onFrame(frame) { trace.now += frame.ms ?? 0 },
+    pause() {
+      pauses.push(trace.decoded.length)
+      trace.now += 1000 // Time spent waiting must not count toward the next slice.
+      onPause?.()
+    },
+  })
+  return { backend: Object.assign(new Backend(), { compression: 'zstd' }), trace, pauses }
+}
+
+test('only explicit opt-in shortens native frame slices, including resets and the final boundary', async () => {
+  const frames = ['header', { ms: 3.75 }, { ms: 0.25 }, { ms: 3 }, { ms: 493 }, { ms: 501 }]
+  for (const [flag, expected] of [[undefined, [5]], ['0', [5]], ['true', [5]], ['1', [3, 5]]]) {
+    const { backend, trace, pauses } = await frameBackend(flag)
+    const result = await backend.readZstdPrefix(frames)
+    assert.deepEqual(pauses, expected)
+    assert.deepEqual(result.complete, frames)
+    assert.deepEqual(trace.decoded, frames)
+    assert.deepEqual([trace.decoders, trace.closed, trace.finished], [1, 1, 1])
+  }
+})
+
+test('a resumed block checks elapsed time from its first frame and reuses the scanner', async () => {
+  const { backend, pauses, trace } = await frameBackend('1')
+  const first = { frames: ['header', { ms: 7 }], final: false }
+  const scanner = await backend.readZstdPrefix([], undefined, first)
+  assert.deepEqual(pauses, [])
+  assert.equal(trace.finished, 0)
+  const last = { frames: [{ ms: 4 }, { ms: 9 }], scanner, final: true }
+  const result = await backend.readZstdPrefix([], undefined, last)
+  assert.deepEqual(pauses, [3])
+  assert.deepEqual(result.complete, [...first.frames, ...last.frames])
+  assert.deepEqual([trace.decoders, trace.closed, trace.finished], [2, 2, 1])
+})
+
+test('abort at a frame pause closes the decoder before reading or publishing more data', async () => {
+  const controller = new AbortController()
+  const { backend, pauses, trace } = await frameBackend('1', () => controller.abort())
+  const frames = ['header', { ms: 4 }, { ms: 1 }]
+  await assert.rejects(backend.decodeStoredLog('log', 'id', frames, 1, controller.signal), { name: 'AbortError' })
+  assert.deepEqual(pauses, [2])
+  assert.deepEqual(trace.decoded, frames.slice(0, 2))
+  assert.deepEqual([trace.decoders, trace.closed, trace.finished], [1, 1, 0])
+  assert.equal(backend.coldLogMemo.get('id'), undefined)
+  await assert.rejects(backend.readZstdPrefix(frames, controller.signal), { name: 'AbortError' })
+  assert.equal(trace.decoders, 1)
 })
 
 test('batched restore consumes one header and only repairs the final partial frame at its absolute offset', async () => {

@@ -98,6 +98,7 @@ edits.jsonl = [insert('bounded JSONL access', 'async stat(id, options) {', [
   `  if (${guard('JsonlSessionPersistence', backend)} || SESSION_FORMAT_VERSION !== 4) return null;`,
   '  return readStoredWindow(this, id, spec, signal, {',
   '    lstat, open, fileRevision, scanZstdFrames, positions: dshHistoryPositions, readTail: readHistoryTail, decompress: zstdDecompressSync,',
+  '    disk: this.dshDisk, pool: typeof dshPool === \'undefined\' ? undefined : dshPool,',
   '    token: (key, rev) => createHash("sha256").update(JSON.stringify([key, rev])).digest("hex"),',
   '    sameHeader: (a, b) => Object.keys(a).length === Object.keys(b).length && Object.keys(a).every(k => a[k] === b[k]),',
   '    readHeader: (fd, sig) => readHistoryHeader(fd, sig, scanZstdFrames, zstdDecompressSync, parseHeaderRecord),',
@@ -137,8 +138,8 @@ export function verifyLazyHistory(read) {
   if (!controller.includes('tail-v1') || !controller.includes('dshOpenHistory') || !view.includes('data-dsh-history')) {
     throw new Error(`${label}: missing compiled preview client`)
   }
-  // Losing either check after bundling would activate the Agent on every cold view.
-  for (const name of ['commands', 'agent-preset']) {
+  // An eager catalog lookup can force full observation before the first interaction.
+  for (const name of ['commands', 'agent-preset', 'skill']) {
     if (!read(`dsh-client-ui-${name}/lib/client.js`).includes('dshOpenHistory')) {
       throw new Error(`${label}: missing deferred ${name} lookup`)
     }

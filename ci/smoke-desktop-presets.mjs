@@ -11,17 +11,20 @@
 //
 // 用法：node ci/smoke-desktop-presets.mjs --runtime <...\resources\app.asar\dsh>
 //         [--node <DeepSeek Harness.exe 或 node>] [--home <DSH_HOME>] [--timeout 180] [--only a,b]
-//         [--expect a,b]（列出的预设必须存在）
+//         [--expect a,b]（可见预设，以及支持显式选择的传统、极简和创造模式旧编号）
+//         [--performance official|fast]（按桌面启动策略设置宿主进程的可选开关）
+//         [--timings]（从 fork 到就绪、预设列表和首次建会话的累计毫秒数）
 //       node ci/smoke-desktop-presets.mjs --init-only --home <DSH_HOME>   只建 profiles/desktop（给 dsh plugin add 用）
 // 退出码：0 = 全部预设可用且都能建会话；1 = 有预设坏了或建会话失败；2 = Host 没起来 / 参数错。
 import { fork, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { neverStartedRows } from './smoke-presets.mjs'
+import { applyFlags, preset } from '../portable/desktop-files/dsh-performance-policy.ts'
 
 /**
  * 桌面版 createPluginProfile 的初始 bundles：web 模板（dsh-base、dsh-web-app，旧布局本仓再加 dsh-cua-bundle）+ desktop-host。
@@ -59,6 +62,40 @@ async function rpc(base, cookie, endpoint, args) {
   return body.result
 }
 
+// The desktop shell passes the client version to the host. CI forks it directly.
+export function desktopVersion(workspace) {
+  if (!workspace) return {}
+  const { version } = JSON.parse(readFileSync(join(workspace, 'package.json'), 'utf8'))
+  if (typeof version !== 'string' || !version.trim()) throw new Error('Missing desktop client version')
+  return { DSH_CLIENT_VERSION: version }
+}
+
+// Only inspect the fresh host created for the timed run. No prompts or model calls are needed.
+export function verifyTrace(home) {
+  const reports = readdirSync(home).filter(name => /^desktop-startup-\d+-\d+\.json$/.test(name))
+  if (reports.length !== 1) throw new Error('Expected exactly one desktop diagnostic report')
+  const { writers, samples, mcpCalls, prompts } = JSON.parse(readFileSync(join(home, reports[0]), 'utf8'))
+  if (!(writers?.created > 0) || !Array.isArray(samples) || !Array.isArray(prompts) || !Array.isArray(mcpCalls?.recent)) {
+    throw new Error('Missing desktop session writer or diagnostic windows')
+  }
+}
+
+/** 保留显式请求的旧编号，让 session/create 验证隐藏预设和别名。 */
+export function desktopSmokePresets({ presets, unavailable }, expected) {
+  if (!Array.isArray(presets) || presets.length === 0) throw new Error('agentPresets/list 一个预设都没有')
+  const rows = [...presets]
+  for (const id of expected) {
+    if (rows.some(row => row.id === id)) continue
+    const target = id === 'cordis' ? 'standard' : id
+    const row = unavailable?.[id]
+    if ((target !== 'standard' && target !== 'minimal') || row?.id !== target) {
+      throw new Error(`预设 ${id} 不在 agentPresets/list 里或映射错误`)
+    }
+    rows.push({ ...row, id })
+  }
+  return rows
+}
+
 async function main() {
   const { values } = parseArgs({
     options: {
@@ -69,6 +106,8 @@ async function main() {
       only: { type: 'string' },
       expect: { type: 'string' },
       'init-only': { type: 'boolean', default: false },
+      timings: { type: 'boolean', default: false },
+      performance: { type: 'string' },
     },
   })
   if (values['init-only']) {
@@ -80,6 +119,11 @@ async function main() {
   // 不能 resolve(fs) 校验 asar 内路径：普通 node 看不见 asar，交给 Host 自己报错。
   const runtimeDir = resolve(values.runtime)
   const node = /[\\/]/.test(values.node) ? resolve(values.node) : values.node
+  const environment = { ...process.env }
+  if (values.performance !== undefined) {
+    if (!['official', 'fast'].includes(values.performance)) throw new Error('Unknown desktop startup preset')
+    applyFlags(environment, preset(values.performance))
+  }
   const scratch = mkdtempSync(join(tmpdir(), 'dsh-desktop-smoke-'))
   const home = values.home ? resolve(values.home) : join(scratch, 'home')
   const workspace = join(scratch, 'workspace')
@@ -95,21 +139,30 @@ async function main() {
   const hostArgs = support !== undefined && existsSync(join(support, 'primary-runtime'))
     ? [join(support, 'primary-runtime'), join(support, 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.mjs'), join(support, 'bin')]
     : ['']
+  const start = performance.now()
+  const times = {}
+  const mark = name => { times[name] ??= Math.round(performance.now() - start) }
   const child = fork(entry, [runtimeDir, projectDir, ...hostArgs], {
     execPath: node,
     execArgv: ['--expose-internals'],
     cwd: scratch,
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', DSH_HOME: home },
+    env: { ...environment, ...desktopVersion(process.env.GITHUB_WORKSPACE), ELECTRON_RUN_AS_NODE: '1', DSH_HOME: home },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   })
   let out = ''
   let err = ''
+  const exited = new Promise(resolveExit => {
+    child.once('exit', resolveExit)
+    child.once('error', resolveExit)
+  })
   child.stdout.on('data', d => { out += d })
   child.stderr.on('data', d => { err += d })
   const ready = new Promise((resolveReady) => {
     child.on('message', (message) => {
-      if (message?.type === 'starting') child.send({ type: 'desktop-auth', secret })
-      else if (message?.type === 'ready') resolveReady({ url: message.url })
+      if (message?.type === 'starting') {
+        mark('startingMs')
+        child.send({ type: 'desktop-auth', secret })
+      } else if (message?.type === 'ready') resolveReady({ url: message.url })
       else if (message?.type === 'fatal') resolveReady({ fatal: message.diagnostic ?? message.message })
     })
     child.on('exit', code => resolveReady({ fatal: `Host 退出，code ${code}` }))
@@ -118,9 +171,8 @@ async function main() {
 
   const failures = []
   const neverStarted = new Map()
-  const seen = []
   try {
-    const timer = new Promise(r => setTimeout(() => r({ fatal: '等待 ready 超时' }), Number(values.timeout) * 1000))
+    const timer = new Promise(r => setTimeout(() => r({ fatal: '等待 ready 超时' }), Number(values.timeout) * 1000).unref())
     const state = await Promise.race([ready, timer])
     if (state.url === undefined) {
       console.error(`Desktop Host 没起来：${state.fatal}`)
@@ -128,14 +180,14 @@ async function main() {
       console.error(err.slice(-8000))
       return 2
     }
+    mark('readyMs')
     const base = new URL(state.url)
     const cookie = `dsh-desktop-session=${secret}`
     const list = await rpc(base, cookie, 'agentPresets/list', {})
     if (!list.ok) throw new Error(`agentPresets/list 失败：${JSON.stringify(list.error)}`)
-    let presets = list.value.presets
-    if (!Array.isArray(presets) || presets.length === 0) throw new Error('agentPresets/list 一个预设都没有')
+    mark('presetsMs')
+    let presets = desktopSmokePresets(list.value, values.expect ? values.expect.split(',') : [])
     console.log(`预设：${presets.map(p => p.id + (p.isDefault ? '(默认)' : '')).join(', ')}`)
-    seen.push(...presets.map(p => p.id))
     if (values.only) {
       const only = new Set(values.only.split(','))
       presets = presets.filter(p => only.has(p.id))
@@ -153,22 +205,23 @@ async function main() {
         for (const row of neverStartedRows(reason)) neverStarted.set(row.name, row.id)
         continue
       }
+      mark('firstSessionMs')
       console.log(`  ok  ${preset.id} → ${created.value.sessionId}`)
-    }
-    for (const id of values.expect ? values.expect.split(',') : []) {
-      if (!seen.includes(id)) failures.push(`预设 ${id} 不在 agentPresets/list 里`)
     }
   } catch (error) {
     failures.push(`冒烟流程出错：${error?.stack ?? error}`)
   } finally {
     if (child.connected) child.send({ type: 'shutdown' })
-    const exited = new Promise(r => child.once('exit', r))
-    await Promise.race([exited, new Promise(r => setTimeout(r, 15_000))])
+    await Promise.race([exited, new Promise(r => setTimeout(r, 15_000).unref())])
     if (child.exitCode === null) child.kill()
+  }
+  if (!values.home && values.timings && environment.DSH_DESKTOP_STARTUP_TRACE === '1' && !failures.length) {
+    try { verifyTrace(home) } catch (error) { failures.push(error.message) }
   }
   const cleanup = () => { if (!values.home) rmSync(scratch, { recursive: true, force: true, maxRetries: 3 }) }
 
   if (failures.length === 0) {
+    if (values.timings) console.log(`desktop-timings ${JSON.stringify(times)}`)
     console.log('Desktop Host：全部预设可挂载、可新建会话')
     cleanup()
     return 0
@@ -185,7 +238,7 @@ async function main() {
     // Host 不把 loader 的 import 错误打到 stdout/stderr：用同一个 node / 运行时 / profile 跑探针拿真错
     const diag = spawnSync(node, ['--expose-internals', join(dirname(fileURLToPath(import.meta.url)), 'diag-desktop-rows.mjs'),
       '--runtime', runtimeDir, '--home', home, '--names', names.join(',')], {
-      cwd: scratch, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', DSH_HOME: home }, encoding: 'utf8', timeout: 120_000,
+      cwd: scratch, env: { ...environment, ELECTRON_RUN_AS_NODE: '1', DSH_HOME: home }, encoding: 'utf8', timeout: 120_000,
     })
     console.error('--- diag-desktop-rows（预设行 importer = profile 目录）---')
     console.error(`${diag.stdout ?? ''}${diag.stderr ?? ''}${diag.error ? String(diag.error) : ''}`.slice(-12000))

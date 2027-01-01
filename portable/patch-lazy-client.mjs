@@ -1,4 +1,4 @@
-// Usage: node portable/patch-lazy-client.mjs <upstream root>
+// Usage: node portable/patch-lazy-client.mjs <upstream root> [--desktop]
 // Only the Web journal opts into read-only cold windows. It owns cancellation, version
 // pinning and resubscription. Other consumers retain the ordinary activation contract.
 // DSH_LAZY_HISTORY=0 on the Host keeps every opening on the native path.
@@ -87,18 +87,20 @@ export const clientEdits = [
     '    this.dshRestore = this.resync().finally(() => { this.dshRestore = undefined })',
     '    return this.dshRestore',
     '  }'),
-  edit(session, 'enter native mode before sending', '    this.promptError = null\n    this.lastAgentError = null',
-    '    if (this.dshPreview || this.dshRestore !== undefined) {',
-    '      await this.dshOpenHistory()',
-    '      if (this.openError !== null) {',
-    '        if (requestId !== undefined) this.retireFailedSubmission(requestId)',
-    "        this.promptError = { op: 'send', error: this.openError }",
-    '        this.notifier.markDirty()',
-    '        return { ok: false, error: this.openError }',
-    '      }',
-    '    }',
+  // Host prompt owns cold activation. Reopening the journal first forces a second observation.
+  edit(session, 'remember the view that submitted the prompt', '    this.promptError = null\n    this.lastAgentError = null',
+    '    const dshPromptGeneration = this.openGeneration',
     '    this.promptError = null',
     '    this.lastAgentError = null'),
+  edit(session, 'refresh only the accepted preview', '    return result\n  }\n\n  /**\n   * Apply the Host\'s acceptance of one prompt: move a blank Session to engaging',
+    "    if (dshPromptGeneration === this.openGeneration && this.dshPreview && this.openState === 'open' && this.events !== undefined) {",
+    '      void this.dshOpenHistory()',
+    '    }',
+    '    return result',
+    '  }',
+    '',
+    '  /**',
+    "   * Apply the Host's acceptance of one prompt: move a blank Session to engaging"),
   edit(session, 'opt into the passive view', '    })\n    this.events = events\n    try {',
     '    }, !this.dshFull && !this.running && this.address === undefined, () => {',
     '      if (this.events === events && generation === this.openGeneration) void this.dshOpenHistory()',
@@ -129,6 +131,16 @@ export const clientEdits = [
   edit('packages/client/ui-commands/src/client/directory.ts', 'separate warmup from demand',
     'export type FetchCommands = (sessionId: SessionId) => Promise<readonly CommandDescriptor[]>',
     'export type FetchCommands = (sessionId: SessionId, demand?: boolean) => Promise<readonly CommandDescriptor[] | undefined>'),
+  // Wait for the opening snapshot before populating the cache shared with slash requests.
+  edit('packages/client/ui-skill/src/client/index.ts', 'skip automatic skill reads in history previews',
+    "      if (sessions.subagentAddress(session.sessionId) !== undefined) return\n      fetchCatalog(session.sessionId).promise.catch(() => {})",
+    "      if (sessions.subagentAddress(session.sessionId) !== undefined) return",
+    "      if (fetches.has(session.sessionId)) return",
+    "      void sessions.using(session.sessionId, { source: 'skillCatalog' }, async (reference) => {",
+    "        const state = reference.binding.session.getSnapshot()",
+    "        if (state.openState !== 'open' || state.dshOpenHistory !== undefined) return",
+    "        await fetchCatalog(session.sessionId).promise",
+    "      }).catch(() => {})"),
   edit('packages/client/ui-commands/src/client/directory.ts', 'carry command intent',
     '  async refresh(sessionId: SessionId): Promise<void> {',
     '  async refresh(sessionId: SessionId, demand = false): Promise<void> {'),
@@ -239,9 +251,76 @@ export const clientEdits = [
     '.composerStack {'),
 ]
 
-export function patchClientText(file, raw) {
-  const edits = clientEdits.filter(e => e.file === file)
+// Desktop can withhold its RPC receipt until the JSONL writer confirms the admission.
+export const desktopSubmissionEdits = [
+  edit(session, 'retry the same plain draft once', '    const requestId = randomUUID() as SessionRequestId',
+    '    const retry = this.dshRetry',
+    '    this.dshRetry = undefined',
+    '    const requestId = retry && this.address === undefined && input.attachments.length === 0',
+    '      && retry.text === input.text && retry.mode === input.mode',
+    '      ? retry.id : randomUUID() as SessionRequestId',
+    '    this.dshLatestSubmission = requestId'),
+  edit(session, 'one unresolved plain submission', '  private localSubmissions = new Map<SessionRequestId, LocalSubmissionRecord>()',
+    '  private localSubmissions = new Map<SessionRequestId, LocalSubmissionRecord>()',
+    '  private dshLatestSubmission: SessionRequestId | undefined',
+    "  private dshRetry: { id: SessionRequestId, text: string, mode: 'queue' | 'steer' } | undefined"),
+  edit(session, 'preserve an already admitted echo on retry', '    this.localSubmissions.set(requestId, {\n      echo: {',
+    '    const existing = this.localSubmissions.get(requestId)',
+    '    this.localSubmissions.set(requestId, existing ?? {',
+    '      echo: {'),
+  edit(session, 'ignore abandon from an earlier submission handle', '    return { requestId, abandon: () => { this.failSubmission(requestId) } }',
+    '    const echo = this.localSubmissions.get(requestId)?.echo',
+    '    return { requestId, abandon: () => {',
+    '      if (this.localSubmissions.get(requestId)?.echo === echo) {',
+    '        this.failSubmission(requestId)',
+    '      }',
+    '    } }'),
+  edit(session, 'keep the unresolved request identity', '      if (firstPrompt) this.firstPromptPendingTurn = false',
+    '      if (firstPrompt) this.firstPromptPendingTurn = false',
+    "      if (this.address === undefined && requestId !== undefined && requestId === this.dshLatestSubmission",
+    "        && content.length === 1 && content[0]?.type === 'text') {",
+     '        this.dshRetry = { id: requestId, text: content[0].text, mode }',
+     '      }'),
+  edit('packages/client/ui-conversation/src/client/service.ts', 'document the durable receipt boundary',
+    "   * outcome is success as soon as the Host accepts the prompt, which an Inbox\n   * row carrying the request id can show before the receipt. The echo's\n   * observed retirement seeds admitted image previews into the durable cache\n   * and removes every attachment from the draft registry; an accepted prompt\n   * whose echo retires unobserved also releases them. Until the Host accepts\n   * the prompt, every attachment remains registered for the composer.",
+    '   * outcome is success when the prompt RPC returns a successful receipt.',
+    '   * Only then does observed retirement transfer image previews to the durable',
+    '   * cache and release the corresponding drafts. Unobserved retirement after',
+    '   * a successful receipt releases the drafts without seeding the cache.'),
+  edit('packages/client/ui-conversation/src/client/service.ts', 'hold attachments until the prompt receipt',
+    "    const ownership = { accepted: false, retiredUnobserved: false }\n    const acceptance = Promise.withResolvers<undefined>()\n    const submission = session.beginSubmission({\n      mode,\n      text,\n      attachments: pendingAttachments,\n      onAccept: () => {\n        ownership.accepted = true\n        accept?.()\n        acceptance.resolve(undefined)\n      },\n      onRetire: (settlement) => {\n        if (settlement.reason === 'observed') this.settleSubmittedAttachments(session.sessionId, attachments, settlement)\n        else if (ownership.accepted) this.releaseDraftAttachments(attachments)\n        else ownership.retiredUnobserved = true\n      },\n    })",
+    "    let release: (() => void) | undefined",
+    "    let confirmed = false",
+    "    const submission = session.beginSubmission({",
+    "      mode, text, attachments: pendingAttachments,",
+    "      onRetire: (settlement) => {",
+    "        release = () => {",
+    "          if (settlement.reason === 'observed') this.settleSubmittedAttachments(session.sessionId, attachments, settlement)",
+    "          else this.releaseDraftAttachments(attachments)",
+    "        }",
+    "        if (confirmed) release()",
+    "      },",
+    "    })"),
+  edit('packages/client/ui-conversation/src/client/service.ts', 'clear the draft only after the prompt RPC',
+    "    // An Inbox row can show the acceptance before the receipt; a receipt that fails afterwards changes\n    // nothing here because the Host already holds the message.\n    const result = await Promise.race([session.prompt(content, mode, signal, submission.requestId), acceptance.promise])\n    if (result !== undefined && !result.ok) return { kind: 'error' }\n    ownership.accepted = true\n    // An accepted prompt whose echo already retired unobserved, as when its queue entry was removed.\n    if (ownership.retiredUnobserved) this.releaseDraftAttachments(attachments)\n    return { kind: 'success' }",
+    "    const result = await session.prompt(content, mode, signal, submission.requestId)",
+    "    if (!result.ok) return { kind: 'error' }",
+    "    confirmed = true",
+    "    accept?.()",
+    "    release?.()",
+    "    return { kind: 'success' }"),
+]
+
+function selectedEdits(desktop) {
+  return desktop ? [...clientEdits, ...desktopSubmissionEdits] : clientEdits
+}
+
+export function patchClientText(file, raw, { desktop = false } = {}) {
+  const edits = selectedEdits(desktop).filter(e => e.file === file)
   const text = raw.replaceAll('\r\n', '\n')
+  if (!desktop && desktopSubmissionEdits.some(e => e.file === file && text.includes(e.to))) {
+    throw new Error(`desktop lazy client edits found in portable source: ${file}`)
+  }
   const marked = edits.some(e => text.includes(e.to))
   let original = text
   if (marked) {
@@ -259,13 +338,13 @@ export function patchClientText(file, raw) {
   return raw.includes('\r\n') ? result.text.replaceAll('\n', '\r\n') : result.text
 }
 
-export function patchClient(root) {
+export function patchClient(root, { desktop = false } = {}) {
   const changes = []
-  for (const file of new Set(clientEdits.map(edit => edit.file))) {
+  for (const file of new Set(selectedEdits(desktop).map(edit => edit.file))) {
     const path = join(root, file)
     if (!existsSync(path)) throw new Error(`missing upstream client: ${file}`)
     const raw = readFileSync(path, 'utf8')
-    const after = patchClientText(file, raw)
+    const after = patchClientText(file, raw, { desktop })
     if (raw !== after) changes.push([path, after])
   }
   for (const [path, after] of changes) writeFileSync(path, after)
@@ -273,6 +352,10 @@ export function patchClient(root) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  if (!process.argv[2]) throw new Error('missing target root')
-  console.log(`patch-lazy-client: ${patchClient(resolve(process.argv[2]))} files changed`)
+  const [root, mode, ...extra] = process.argv.slice(2)
+  if (!root || (mode !== undefined && mode !== '--desktop') || extra.length > 0) {
+    throw new Error('usage: patch-lazy-client.mjs <upstream root> [--desktop]')
+  }
+  const changed = patchClient(resolve(root), { desktop: mode === '--desktop' })
+  console.log(`patch-lazy-client: ${changed} files changed`)
 }

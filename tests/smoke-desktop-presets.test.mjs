@@ -4,8 +4,33 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { DESKTOP_BUNDLES, ensureDesktopProfile } from '../ci/smoke-desktop-presets.mjs'
+import { DESKTOP_BUNDLES, desktopSmokePresets, desktopVersion, ensureDesktopProfile, verifyTrace } from '../ci/smoke-desktop-presets.mjs'
 import { exportInterception } from '../ci/diag-desktop-rows.mjs'
+
+test('desktop smoke requests hidden modes and the original creator ID without changing picker rows', () => {
+  const expected = ['standard', 'chat', 'ptc', 'minimal', 'cordis']
+  const presets = [{ id: 'ptc', isDefault: true }, { id: 'chat' }]
+  const standard = { id: 'standard' }
+  const minimal = { id: 'minimal', broken: 'missing plugin' }
+  const unavailable = { standard, minimal, cordis: standard }
+  const rows = desktopSmokePresets({ presets, unavailable }, expected)
+  assert.deepEqual(rows, [...presets, standard, minimal, { id: 'cordis' }])
+  assert.equal(presets.length, 2)
+  assert.equal(unavailable.cordis.id, 'standard')
+  const legacy = expected.map(id => ({ id }))
+  assert.deepEqual(desktopSmokePresets({ presets: legacy }, expected), legacy)
+  assert.deepEqual(desktopSmokePresets({ presets: legacy, unavailable }, expected), legacy)
+})
+
+test('desktop smoke rejects missing presets, wrong aliases and hidden public modes', () => {
+  const presets = [{ id: 'ptc' }, { id: 'chat' }]
+  for (const [id, row] of [['standard', undefined], ['minimal', { id: 'standard' }],
+    ['cordis', { id: 'minimal' }], ['skadi', { id: 'skadi' }], ['ptc', { id: 'ptc' }], ['chat', { id: 'chat' }]]) {
+    const roster = { presets: presets.filter(p => p.id !== id), unavailable: { [id]: row } }
+    assert.throws(() => desktopSmokePresets(roster, [id]), new RegExp(id))
+  }
+  assert.throws(() => desktopSmokePresets({ presets: [] }, []), /agentPresets/)
+})
 
 test('ensureDesktopProfile 按桌面版 initProfile 的形状建 profiles/desktop，已有的不动', () => {
   const home = mkdtempSync(join(tmpdir(), 'dsh-desktop-profile-'))
@@ -21,6 +46,25 @@ test('ensureDesktopProfile 按桌面版 initProfile 的形状建 profiles/deskto
     ensureDesktopProfile(home)
     assert.equal(readFileSync(join(dir, 'package.json'), 'utf8'), '{"name":"mine"}\n')
   } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test('desktop smoke checks the source version and fresh host diagnostics', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-report-'))
+  try {
+    const manifest = join(dir, 'package.json')
+    writeFileSync(manifest, '{}')
+    assert.throws(() => desktopVersion(dir), /version/)
+    writeFileSync(manifest, JSON.stringify({ version: '1.0.0-test' }))
+    assert.equal(desktopVersion(dir).DSH_CLIENT_VERSION, '1.0.0-test')
+    assert.deepEqual(desktopVersion(undefined), {})
+    assert.throws(() => verifyTrace(dir), /exactly one/)
+    const report = join(dir, 'desktop-startup-200-300.json')
+    const trace = { writers: { created: 1 }, samples: [], mcpCalls: { recent: [] }, prompts: [] }
+    writeFileSync(report, JSON.stringify({ ...trace, prompts: undefined }))
+    assert.throws(() => verifyTrace(dir), /diagnostic/)
+    writeFileSync(report, JSON.stringify(trace))
+    verifyTrace(dir)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
 test('exportInterception 只给 dsh-app-boot/lib/index.js 补导出', () => {

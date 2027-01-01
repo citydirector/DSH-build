@@ -37,6 +37,7 @@
 | 胶水更新也能送达 | 包里除上游提交号 `VERSION` 外还有本仓库指纹 `GLUE`，只改了补丁 / 启动器 / 更新器的版本也会被识别为新版 | 🟢🔵 | `dsh-updater.cs` · `ci/` |
 | **插件跟着版本走** | 覆盖前用新运行时检查 profile 插件，给不兼容的插件找到兼容版本；覆盖后用官方 `dsh plugin add` 逐个升级，失败的由上游自动回滚 | 🟢🔵 | `plugin-refresh.mjs` · `dsh-updater.cs` |
 | 手动更新插件 | `update.exe --plugins`：把所有插件升到兼容当前版本的最新版 | 🟢🔵 | 同上 |
+| 桌面插件启动 | 复用宿主已开放的五个加载器模块，保留原生许可检查、Cordis 注册顺序和原有回退。用 `DSH_DESKTOP_FAST_BOOT=1` 开启。 | 🔵 | `patch-desktop-plugin-boot.mjs`（产物） |
 | 便携版 `dsh plugin` 可用 | 上游 CLI 要求 PATH 上有 pnpm，便携版只带 node，所以 `dsh plugin` 一直报 "pnpm was not found"。现在随包带 pnpm（与上游同版本） | 🟢 | `dsh-plugin-cli.mjs` · `assemble-runtime.ps1` |
 | 不再提示 pnpm 可升级 | 随包 pnpm 自带的 update-notifier 会在 `install` / `add` 后联网比对并提示升级，但随包版本跟上游钉死、不该被单方面顶掉（`12.x` 在工作区里跑 `pnpm run` 会失败）。两条 pnpm 入口——便携版 `dsh plugin` 与桌面端插件面板——都用 `PNPM_CONFIG_UPDATE_NOTIFIER=false` 关掉 | 🟢🔵 | `dsh-plugin-cli.mjs` · `patch-desktop-pnpm-notifier.mjs`（源码） |
 | 会话格式自动迁移 v2/v3 → v4 | 把上游迁移脚本打成单文件随包分发，每个版本首次启动跑一次；已全部是 v4 时毫秒级跳过 | 🟢🔵 | `build-migrator.mjs` · `dsh-launcher.cs` |
@@ -63,7 +64,15 @@
 | Gemini 拒绝工具声明 | 仅在发给 Gemini 的请求副本中移除非字符串枚举。其他模型、已存工具声明和示例保留原始约束 | 🟢🔵 | `patch-tool-schema.mjs`（产物） |
 | 会话写锁失效 | Windows 命名信号量改为对**解析符号链接后的真实路径**取哈希；经 junction / subst / 链接的 DSH_HOME 也能互斥 | 🟢🔵 | `patch-session-lock.mjs`（产物） |
 | 长会话恢复 | 逐条解码并压缩嵌套工具字段，校验时只复用最近一份展开的参数，分段让宿主处理其他请求，保留完整配对检查。之后同步读取时，每份历史最多缓存两个已展开的对象。只读期间保留原始快照，后台激活复核版本后可复用。同一版本合并读取，大文件排队，磁盘历史保持完整。 | 🟢🔵 | `patch-ptc-history.mjs`（产物） |
-| 大会话按需浏览 | 对至少 8 MiB、未激活且没有分叉的 V4 Zstandard 日志，首次请求最近至多 12 条消息，点**加载更早**按页查看。点**完整打开**、发送消息或请求斜杠命令时恢复会话和插件状态。插件主动请求 Agent 也能触发原生恢复。自定义读取、文件变化、窗口无法确认时使用原生恢复。启动前设 `DSH_LAZY_HISTORY=0` 可关闭。 | 🟢🔵 | `patch-lazy-client.mjs` · `patch-lazy-history.mjs` |
+| 分时解压 | `DSH_HISTORY_COOPERATIVE=1` 在恢复 Zstandard 日志时，将帧边界的让出检查预算调至 4 毫秒。默认仍为 500 毫秒。 | 🟢🔵 | `patch-ptc-history.mjs`（产物） |
+| 会话历史内存管理 | 共享缓存和读取额度，压缩旧事件，在完整校验后建立翻页索引。 | 🟢🔵 | `patch-ptc-history.mjs`、`patch-lazy-history.mjs` |
+| 大会话按需浏览 | 对压缩后至少 8 MiB（托管模式为 2 MiB）、未激活且没有分叉的 V4 Zstandard 日志，首次请求最近至多 12 条消息，只读预览跳过技能目录预热，主动请求时仍可加载。点**加载更早**按页查看。点**完整打开**、发送消息或请求斜杠命令时恢复会话和插件状态。插件主动请求 Agent 也能触发原生恢复。自定义读取、文件变化、窗口无法确认时使用原生恢复。启动前设 `DSH_LAZY_HISTORY=0` 可关闭。 | 🟢🔵 | `patch-lazy-client.mjs` · `patch-lazy-history.mjs` |
+| 启动与性能 | 桌面独立设置页，默认官方原版。支持预设、单项覆盖、确认重置和一次性回退。 | 🔵 | `patch-desktop-performance.mjs`（源码） |
+| 桌面启动选项 | `DSH_DESKTOP_ASYNC_MCP=1` 允许符合条件的可选 MCP 服务在启动后继续连接，工具可能稍后出现。`DSH_DESKTOP_STARTUP_TRACE=1` 在 `DSH_HOME` 下保留本次启动的分段耗时。两项默认关闭。 | 🔵 | `patch-desktop-startup.mjs` |
+| 桌面会话保存保护 | 内置持久化服务在交付新建或恢复的可写会话前检查存储服务与写入句柄。存储缺席会明确报错。 | 🔵 | `patch-desktop-persistence.mjs` |
+| 桌面发送确认 | 预览中可直接提交，收到成功回执后清稿。启用 `DSH_DESKTOP_DURABLE_PROMPTS=1` 时，内置 JSONL 写入器必须先确认已写到对应事件。 | 🔵 | `patch-desktop-prompt.mjs`、`patch-lazy-client.mjs` |
+| 桌面恢复与诊断 | 分片读取大帧、按页复用、复用回执索引、释放已领取结果、共享等值 MCP 文本和独立心跳。均需显式开启。 | 🔵 | `patch-desktop-managed.mjs` |
+| 桌面恢复试验 | 可合并恢复内置状态，按需还原事件，复用首发回执，记录停顿前后的变化。各项可单独关闭。 | 🔵 | `patch-desktop-trial.mjs` |
 | 重启恢复卡 | 历史记录和本次选择分开显示，单独关闭旧报告不影响正在提交的决定。 | 🟢🔵 | `patch-recovery-card.mjs`（源码） |
 | 启动时读取欢迎页状态遭遇连接重置 | 首次读取响应正文时遇到 `ECONNRESET`，若原宿主仍然就绪，自动重试一次。 | 🔵 | `patch-desktop-welcome-retry.mjs`（源码） |
 | 桌面端沙箱命令一律 `0xC0000142` | Electron 是 GUI 子系统，ACL 沙箱 runner 没有控制台，受限子进程在 DLL 初始化时就退出；现在 runner 会先 `AllocConsole` | 🔵 | `patch-windows-acl-runner-console.mjs`（源码） |
@@ -97,11 +106,45 @@ flowchart LR
 
 ## 使用
 
+桌面端使用内置持久化服务时，新建和恢复可写会话需要可用的存储。若出现存储不可用提示，请检查存储插件并重启后重试。仅在有意使用纯内存会话时设置 `DSH_DESKTOP_REQUIRE_PERSISTENCE=0` 恢复旧行为。未保存的会话可能在退出时消失。若分叉时存储服务切换，新会话可能已经写入。请先核对会话列表再重试。
+
+启用 `DSH_DESKTOP_ASYNC_MCP=1` 时，模型能看到延后连接的服务状态，宿主会在内存紧张时释放可重建的历史缓存。`DSH_DESKTOP_STARTUP_TRACE=1` 还会记录匿名连接状态、会话写入能力检查和内存压力。两项默认关闭。
+
+启用诊断时，报告保留最近 60 个内存和事件循环延迟样本、32 次 MCP 调用与 32 次发送的分段耗时。调用只区分 FoxMCP 与其他服务，输出大小是有上限的估计值。报告不包含正文。
+
+桌面端收到成功的发送回执后才清稿并移交附件。便携端保留上游通过收件箱确认接收的行为。启用 `DSH_DESKTOP_DURABLE_PROMPTS=1` 后，发送可能仍需等待宿主恢复可写会话。内置 JSONL 写入未确认时保留草稿。先核对历史，再在同一会话内重试未改动的纯文本和发送模式，可以复用请求编号。附件、关窗与重新启动不保证复用。此项默认关闭。
+
+手动运行构建时，仅试用分支可通过 `trial_upstream_tag` 选择上游发行标签（如 `dsh-v0.4.0-rc.1`）。为空时试用分支跟随上游 master。试用构建只上传附件。
+
+### 可选性能实验
+
+桌面应用通过「启动与性能」管理以下开关。变量名用于识别对应功能，启用值为 `1`。本页管理的开关会覆盖从环境继承的同名值。
+
+- `DSH_DESKTOP_FAST_BOOT=1` 允许桌面宿主复用已有的 Node 加载器模块。插件仍按原先顺序激活。
+- `DSH_HISTORY_COOPERATIVE=1` 使历史恢复更频繁地让出线程。单个大帧仍可能阻塞，总恢复时间可能增加。
+- `DSH_HISTORY_MANAGED=1` 让同一宿主内的空闲缓存、索引和读取任务共享额度。恢复时分批校验事件并重建消息列表。旧事件保留压缩副本供同步读取。自动额度为 64–256 MiB，可用 `DSH_HISTORY_BUDGET_MIB` 指定 64–512 的整数。活动事件的压缩副本和应用自身内存另计。
+
+下列桌面选项在官方原版预设下全部关闭。恢复默认、保存并完全重启即可回退。详见[桌面说明](portable/README-desktop.md)。
+
+- `DSH_HISTORY_SLICE=1` 在大帧内分片扫描。配合 `DSH_HISTORY_MANAGED=1` 可在预算充足时一次分配输出区。
+- `DSH_HISTORY_PAGE_BATCH=1` 配合托管历史额度，在同一轮事件循环内复用已计费的解压页，压力下推迟后台搜索预热。
+- `DSH_HISTORY_RECEIPTS=1` 配合托管恢复和 `DSH_DESKTOP_DURABLE_PROMPTS=1`，在完整恢复后复用内置 JSONL 的去重索引。写入确认仍生效。
+- `DSH_JOBS_RELEASE=1` 在首次领取结果的响应组装完成后释放作业表中的引用。`DSH_MCP_SHARE_TEXT=1` 让单文本块与完全相等的结构化结果共享字符串。
+- `DSH_DESKTOP_DIAGNOSTICS=1` 同时开启启动诊断与父进程心跳，记录内存、解压、发送阶段和 MCP 标准输出接收量。HTTP 等未计量范围单列标记。
+- `DSH_STATE_SLICES=1` 在托管恢复时合并遍历内置状态。启用 `DSH_HISTORY_MANAGED=1` 和 `DSH_HISTORY_PAGE_BATCH=1` 后，`DSH_HISTORY_LOCALITY=1` 只还原实际读取的条目，并在提取搜索索引字段时同步计算事件前缀摘要。
+- `DSH_TOKEN_PREFIX=1` 按需复制助手回答前的计量基线。`DSH_PTC_REUSE=1` 让每个模块复用同一读取器解压的最多 8 个字符串，序列化长度合计不超过 1 MiB。切换读取器或到达微任务检查点时清空。
+- `DSH_PROMPT_HANDOFF=1` 让启用写入确认的发送流程复用已核实的历史前缀。复用检查不通过时回到原生去重索引，仍须确认写入。
+- `DSH_HISTORY_IO=1` 减少读取大压缩头时的内存复制。`DSH_STALL_REPORT=1` 记录最近 32 次至少 5 秒的采样间隔。读写与解压量分开计数，不能据此推算物理磁盘速度。
+
 ### 桌面端
 
 1. 解压到**短路径**（如 `D:\dsh-desktop`）
 2. 双击 `DeepSeek Harness.exe`（Web UI 端口 19387，与便携版的 3080 不冲突）
 3. 首次使用时填 DeepSeek API key
+
+桌面应用的 **设置 → 启动与性能** 与「通用设置」平级。首次启动、偏好缺失或损坏、恢复默认均选 **官方原版**，关闭 19 项可选开关，保留绿色版数据目录与会话写入保护。「快速」启用 16 项非诊断选项。「自定义」可选择基础预设，逐项调整。保存后下次完整启动生效，取消重启会保留已保存的更改。
+
+请先完全退出桌面应用。运行 `DSH-Normal.cmd`（`--dsh-normal`）或 `DSH-Fast.cmd`（`--dsh-fast`）只影响本次启动。运行 `DeepSeek Harness.exe --dsh-reset-performance` 并确认，仅重置这页的偏好。
 
 更多细节（清单驱动的更新、静态验收项）见 [portable/README-desktop.md](portable/README-desktop.md)。
 

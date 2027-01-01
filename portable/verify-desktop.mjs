@@ -27,9 +27,16 @@ import { parseAsarBuffer, readAsarFile, walkAsarEntries } from './asar-format.mj
 // 内置预设引用的插件行：包、入口、@deepseek-ai 依赖闭包都得在运行时段里（与便携版 / npm 同一份判据）
 import { asarAccessor, checkPresetRows } from './check-preset-rows.mjs'
 import { verifyHistory } from './patch-ptc-history.mjs'
+import { verifyPluginBoot } from './patch-desktop-plugin-boot.mjs'
+import { verifyStartup } from './patch-desktop-startup.mjs'
+import { verifyPrompt } from './patch-desktop-prompt.mjs'
+import { verifyManaged } from './patch-desktop-managed.mjs'
+import { verifyTrial } from './patch-desktop-trial.mjs'
+import { verifyPersistence } from './patch-desktop-persistence.mjs'
 import { verifyLazyHistory } from './patch-lazy-history.mjs'
 import { verifyRecoveryBundle } from './patch-recovery-card.mjs'
 import { verifyWelcomeBundle } from './patch-desktop-welcome-retry.mjs'
+import { verifyPerformance } from './patch-desktop-performance.mjs'
 import { patchRoute } from './patch-tool-schema.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -109,18 +116,39 @@ function main() {
       verifyWelcomeBundle(readAsarFile(buffer, 'lib/main.js').toString('utf8'))
       notes.push('ok   desktop: retry a reset welcome read once')
     } catch (error) { problems.push(`FAIL welcome retry — ${error instanceof Error ? error.message : String(error)}`) }
+    try {
+      verifyPerformance(stage, path => readAsarFile(buffer, path).toString('utf8'))
+      notes.push('ok   desktop: startup preferences, desktop bridge and launchers')
+    } catch (error) { problems.push(`FAIL startup preferences — ${error instanceof Error ? error.message : String(error)}`) }
   } else problems.push('FAIL resources/app.asar missing')
 
   // 预设行：缺一个包，用户「新建会话」就是 agent-preset/invalid: <row> (<pkg>): never started
   if (existsSync(asarPath)) {
     const fs = asarAccessor(asarPath, 'dsh')
     try {
+      const managed = verifyTrial(path => path.startsWith('dsh/')
+        ? fs.read(path.slice(4)) : readAsarFile(readFileSync(asarPath), path).toString('utf8'))
+      const prior = verifyManaged(managed)
+      notes.push('ok   desktop: cooperative state replay, sparse pages, storage counters and prompt recovery')
+      notes.push('ok   desktop: managed host modules and heartbeat protocol')
+      const readBase = path => prior(`dsh/${path}`)
       verifyHistory({
         exists: path => fs.exists(`node_modules/@deepseek-ai/${path}`),
-        read: path => fs.read(`node_modules/@deepseek-ai/${path}`),
+        read: path => readBase(`node_modules/@deepseek-ai/${path}`),
       })
       notes.push('ok   runtime: streaming PTC history, bounded reads and startup recovery defaults')
-      verifyLazyHistory(path => fs.read(`node_modules/@deepseek-ai/${path}`))
+      verifyLazyHistory(path => readBase(`node_modules/@deepseek-ai/${path}`))
+      verifyPluginBoot(readBase('node_modules/@deepseek-ai/dsh-app-boot/lib/index.js'))
+      verifyStartup(readBase('node_modules/@deepseek-ai/dsh-app-boot/lib/index.js'), 'boot')
+      verifyStartup(readBase('node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js'), 'mcp')
+      verifyPersistence(readBase('node_modules/@deepseek-ai/dsh-session-data-persisted/lib/index.js'))
+      verifyPrompt(readBase('node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js'), 'controller')
+      verifyPrompt(readBase('node_modules/@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js'), 'jsonl')
+      const controllerClient = fs.read('node_modules/@deepseek-ai/dsh-api-session-controller/lib/client.js')
+      const conversationClient = fs.read('node_modules/@deepseek-ai/dsh-client-ui-conversation/lib/client.js')
+      check(controllerClient.includes('dshRetry') && conversationClient.includes('submission.requestId') &&
+        !/Promise[.]race[(]\[session[.]prompt[(]/.test(conversationClient), 'client: await prompt receipt before clearing draft')
+      notes.push('ok   runtime: optional native builtin resolution for desktop startup')
       notes.push('ok   runtime: bounded history, client and transport schemas')
       verifyRecoveryBundle(fs.read('node_modules/@deepseek-ai/dsh-session-auto-resume/lib/client.js'))
       notes.push('ok   client: independent recovery actions and earlier reports')

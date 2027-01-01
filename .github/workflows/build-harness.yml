@@ -31,6 +31,10 @@ on:
         type: choice
         options: [auto, dev, main]
         default: auto
+      trial_upstream_tag:
+        description: "仅试用分支可指定官方 dsh-v 版本标签，留空跟随 master"
+        type: string
+        required: false
 
 # 同通道构建排队（不取消正在跑的）：release 收尾是 delete + create，非原子，
 # 同通道并发会互相删掉 release/tag，可能发出资产不全或 body 与资产不同源的产物。
@@ -93,6 +97,7 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_CHANNEL: ${{ inputs.channel }}
+          TRIAL_UPSTREAM_TAG: ${{ inputs.trial_upstream_tag }}
           BUILD_SHA: ${{ github.sha }}
         run: bash _build_repo/ci/resolve-target.sh
 

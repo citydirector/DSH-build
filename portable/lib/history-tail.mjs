@@ -5,10 +5,10 @@
 // function can be embedded in the built Host without importing runtime symbols.
 // Malformed frames or rows, sequence gaps, torn tails, uncertain boundaries and
 // exhausted budgets return null. Cancellation always throws.
-export async function readHistoryTail({ handle, size, beforeSeq, maxMessages, turnWindow, signal, decodeRow, parseFrames, decodeFrame, deadlineMs, boundary }) {
+export async function readHistoryTail({ handle, size, beforeSeq, maxMessages, turnWindow, signal, decodeRow, parseFrames, decodeFrame, deadlineMs, boundary, firstFrame, workBytes = 128 * 1024 * 1024 }) {
   const CHUNK = 128 * 1024
-  const MAX_READ = 32 * 1024 * 1024
-  const MAX_DECODED = 96 * 1024 * 1024
+  const MAX_READ = Math.min(32 * 1024 * 1024, Math.floor(workBytes / 4))
+  const MAX_DECODED = Math.min(96 * 1024 * 1024, workBytes - MAX_READ)
   const MAX_FRAMES = 65536
   const MAX_LINES = 300000
   const MAX_CANDIDATES = 131072
@@ -238,31 +238,42 @@ export async function readHistoryTail({ handle, size, beforeSeq, maxMessages, tu
 
     while (frameEnd > 0) {
       await checkpoint()
-      let found = null
-      for (;;) {
-        const minAbs = bufStart
-        const maxAbs = searchedFromAbs === null ? frameEnd - 8 : Math.min(frameEnd - 8, searchedFromAbs - 1)
-        if (maxAbs >= minAbs) {
-          found = await findCandidate(minAbs, maxAbs)
-          if (found) break
-          searchedFromAbs = bufStart
+      let frameAbsStart, decoded
+      if (firstFrame) {
+        if (firstFrame.end !== frameEnd || !Number.isSafeInteger(firstFrame.start) ||
+            firstFrame.start <= 0 || firstFrame.start >= frameEnd) return null
+        decoded = firstFrame.raw
+        frameAbsStart = firstFrame.start
+        totalRead += frameEnd - frameAbsStart
+        if (totalRead > MAX_READ) return null
+        bufStart = frameAbsStart
+        firstFrame = undefined
+      } else {
+        let found = null
+        for (;;) {
+          const minAbs = bufStart
+          const maxAbs = searchedFromAbs === null ? frameEnd - 8 : Math.min(frameEnd - 8, searchedFromAbs - 1)
+          if (maxAbs >= minAbs) {
+            found = await findCandidate(minAbs, maxAbs)
+            if (found) break
+            searchedFromAbs = bufStart
+          }
+          if (bufStart === 0) return null
+          const len = Math.min(CHUNK, bufStart)
+          if (totalRead + len > MAX_READ) return null
+          await prepend(len)
         }
-        if (bufStart === 0) return null
-        const len = Math.min(CHUNK, bufStart)
-        if (totalRead + len > MAX_READ) return null
-        await prepend(len)
-      }
 
-      const frameAbsStart = frameEnd - found.len
-      const frameBytes = storage.subarray(dataOff + found.relStart, dataOff + found.relStart + found.len)
+        frameAbsStart = frameEnd - found.len
+        const frameBytes = storage.subarray(dataOff + found.relStart, dataOff + found.relStart + found.len)
+        try {
+          decoded = decodeFrame(frameBytes)
+        } catch {
+          return null
+        }
+      }
       framesDecoded += 1
       if (framesDecoded > MAX_FRAMES) throw BUDGET
-      let decoded
-      try {
-        decoded = decodeFrame(frameBytes)
-      } catch {
-        return null
-      }
       if (!Buffer.isBuffer(decoded)) {
         if (decoded instanceof Uint8Array) decoded = Buffer.from(decoded.buffer, decoded.byteOffset, decoded.byteLength)
         else return null

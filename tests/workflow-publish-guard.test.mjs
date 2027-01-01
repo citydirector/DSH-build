@@ -45,6 +45,20 @@ test('release 的 if 只在 main / dev 上放行', () => {
   assert.doesNotMatch(condition, /always\(/u)
 })
 
+test('release tags can only select a validated, manual trial build', () => {
+  const script = readFileSync(join(ROOT, 'ci', 'resolve-target.sh'), 'utf8').replaceAll('\r\n', '\n')
+  assert(LINES.some(l => l.trim() === 'TRIAL_UPSTREAM_TAG: ${{ inputs.trial_upstream_tag }}'))
+  const branch = script.slice(script.indexOf('if [ -n "${TRIAL_UPSTREAM_TAG:-}" ]'), script.indexOf('elif [ "$channel" = "main" ]; then'))
+  assert(branch.includes('[ "$channel" != trial ] || [ "$EVENT_NAME" != workflow_dispatch ]'))
+  assert(branch.includes('repos/deepseek-ai/deepseek-harness/commits/refs/tags/$TRIAL_UPSTREAM_TAG'))
+  assert.equal(branch.split('exit 1').length, 4)
+  const mask = new RegExp(branch.split('TRIAL_UPSTREAM_TAG" =~ ')[1].split(' ]]')[0])
+  for (const label of ['dsh-v0.4.0-rc.1', 'dsh-v1.0.0', 'dsh-v1.2.3-alpha.7']) assert(mask.test(label))
+  for (const label of ['master', 'dsh-v0x4x0-rc.1', 'dsh-v0.4.0-rc/1', 'dsh-v1.2.3../dev', 'dsh-v1.2.3;echo']) assert(!mask.test(label))
+  assert(branch.includes('^'+ '[0-9a-f]{40}$'))
+  assert(!branch.includes('release_tag='))
+})
+
 test('trial refs have no release target and build jobs can only read contents', () => {
   const resolve = readFileSync(join(ROOT, 'ci', 'resolve-target.sh'), 'utf8').replaceAll('\r\n', '\n')
   const boundary = resolve.indexOf('case "$REF_NAME" in\n  main|dev) ;;\n  *) channel=trial; tag= ;;\nesac')

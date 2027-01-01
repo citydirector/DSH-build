@@ -121,26 +121,33 @@ export async function dshBuildZstd(path, signal, { open, stat, revision, scan, c
 
 // Never evict an outstanding observation lease. When the last lease drops,
 // discard oversized entries before evicting the smaller, reusable entries.
-export function dshBuildTrim(cache, capacity, budget, keep) {
+export function dshBuildTrim(cache, capacity, budget, keep, pool) {
   let total = 0
   for (const [id, entry] of cache) {
     if (entry === keep || entry.refs > 0) continue
     const size = entry.dshBytes
-    if (!Number.isSafeInteger(size) || size < 0 || size > budget) cache.delete(id)
+    if (!Number.isSafeInteger(size) || size < 0 || size > budget) {
+      pool?.idle(cache, id, entry, true)
+      cache.delete(id)
+    }
     else total += entry.dshBytes
   }
   for (const [id, entry] of cache) {
     if (cache.size <= capacity && total <= budget) break
     if (entry === keep || entry.refs > 0) continue
     total -= entry.dshBytes
+    pool?.idle(cache, id, entry, true)
     cache.delete(id)
+  }
+  if (pool) for (const [id, entry] of cache) {
+    pool.idle(cache, id, entry, entry === keep || entry.refs > 0)
   }
 }
 
 // The idle cache has independent byte and entry limits. Large current logs
 // are reachable through a full read during promotion. Index them weakly so
 // unrelated reads cannot evict a still-owned generation or keep it alive.
-export function dshBuildMemo(limit, budget) {
+export function dshBuildMemo(limit, budget, pool) {
   const items = new Map()
   const sizes = new WeakMap()
   const handoffs = new Map()
@@ -153,6 +160,8 @@ export function dshBuildMemo(limit, budget) {
       retired.unregister(ref)
       return handoffs.delete(id)
     }
+    const entry = items.get(id)
+    if (entry) pool?.idle(items, id, entry, true)
     return items.delete(id)
   }
   return {
@@ -172,7 +181,50 @@ export function dshBuildMemo(limit, budget) {
         return
       }
       items.set(id, { value, dshBytes: bytes })
-      dshBuildTrim(items, limit, budget)
+      dshBuildTrim(items, limit, budget, undefined, pool)
     },
   }
+}
+
+// Observe the native scanner after it consumes each reusable decoder view.
+// Only fully admitted one-event rows can be addressed by physical line.
+export function* dshIndexFrames(decoded, frames, part, current) {
+  let n = 0
+  for (const plaintext of decoded) {
+    const { start, end } = frames[n++]
+    const scanner = current()
+    const emitted = scanner?.eventCount
+    const added = scanner?.restore.collector.values.length
+    yield plaintext
+    if (!scanner) part.index.header(part.offset + end)
+    else part.index.frame({
+      start: part.offset + start, end: part.offset + end, plaintext,
+      emitted: scanner.eventCount - emitted,
+      added: scanner.dshPtc.aligned ? scanner.restore.collector.values.length - added : -1,
+    })
+  }
+}
+
+// A failed or restarted scan never leaves a partial index. A concurrent
+// append can return a legitimate earlier prefix, but cannot publish that prefix.
+export async function dshRestoreIndexed(backend, source, signal, read, stat, revision) {
+  let tracker
+  try {
+    const stored = await read((view, part) => {
+      if (part.offset === 0) {
+        tracker?.abort()
+        tracker = backend.dshDisk?.begin(source, signal)
+      }
+      return backend.readZstdPrefix(view, signal, { ...part, index: tracker })
+    })
+    if (tracker && stored.status === 'current' && stored.meta.version === 4 && stored.meta.id === source.id &&
+        stored.revision === source.revision && stored.tornTruncateTo === undefined && !stored.recoveredTail?.length) {
+      const info = await stat(source.path, { bigint: true })
+      signal.throwIfAborted()
+      if (revision(info) === source.revision) tracker.finish({
+        revision: source.revision, size: source.size, eventCount: stored.events.length, validated: true,
+      })
+    }
+    return stored
+  } finally { tracker?.abort() }
 }

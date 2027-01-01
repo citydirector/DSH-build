@@ -6,13 +6,20 @@
 // freezeStoredEvents alone leaves a full uncompressed log live during validation.
 // Yield between native v4 checks rather than validating independent chunks:
 // an interrupted compaction or nested call can straddle any chunk boundary.
+// readZstdPrefix can block for 500 ms between frames. DSH_HISTORY_COOPERATIVE=1
+// uses the tail reader’s 4 ms budget in the native loop, keeping one decoder
+// and the original abort checks. Unset it to retain upstream scheduling.
 // Patch only built Host modules so browser bundles never import a Node codec.
 // Retire when upstream bounds both newly appended and restored PTC history.
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { applyEditsToText, countOccurrences } from './lib/apply-edits.mjs'
-import { dshBuildReads, dshBuildTrim, dshBuildMemo, dshBuildZstd, historyBudget } from './lib/history-reads.mjs'
+import { dshBuildReads, dshBuildTrim, dshBuildMemo, dshBuildZstd, historyBudget, dshIndexFrames, dshRestoreIndexed } from './lib/history-reads.mjs'
+import { dshBuildDisk } from './lib/history-disk.mjs'
+import { dshBuildBudget, dshHistoryPool } from './lib/history-budget.mjs'
+import { dshBuildPacked } from './lib/history-packed.mjs'
+import { seedEdits, surfaceEdits, restoreEdits, loopEdits, dshDrive } from './lib/history-replay.mjs'
 
 // Injected verbatim. Each Session or individual cold read owns its pending pairs.
 export function dshBuildPtcHistory(freeze, replay) {
@@ -119,23 +126,61 @@ export function dshBuildPtcHistory(freeze, replay) {
   }
 }
 
+// Both buffered live events and the initial flush advance the same durable
+// cursor. Never replace a pending write, a divergent mirror or the hot tail.
+export function dshBindActive(owner, data, pool, packed) {
+  const state = data?.handle?.state
+  if (!pool || !Array.isArray(data?.events) || !Array.isArray(owner.log) ||
+      !Number.isSafeInteger(state?.cursor) || state.cursor < 0) return
+  let next = Math.max(0, Math.min(data.events.length, state.cursor) - 64)
+  const pages = packed.open({ events: data.events, mirrors: [owner.log], start: next, tail: 64 })
+  let queued = false
+  // Wait for a batch of 32 on new writes, then drain its remainder too.
+  function schedule(batch = 32) {
+    if (!queued && state.cursor > next && data.events.length - next >= 64 + batch) {
+      queued = true
+      setImmediate(step)
+    }
+  }
+  function step() {
+    queued = false
+    const end = Math.min(next + 64, state.cursor, data.events.length - 64)
+    if (!(end > next) || owner.log.length !== data.events.length) return
+    for (let i = next; i < end; i++) if (owner.log[i] !== data.events[i]) return
+    const { cursor } = pages.sync({ pin: end })
+    if (cursor <= next) return // Retry on a later write when scratch space is available.
+    data.eventsSnapshot = undefined
+    next = cursor
+    schedule(1)
+  }
+  pool.bind(state, schedule)
+  schedule()
+}
+
 // Only the current JSONL scanner owns this collector. A decoder can emit zero,
 // one or several events for a row. Pack settled events after admission, outside
 // the recoverable parse-error handler, and include any emitted at finish().
-export function dshBuildScanner(collector, freeze, packHistory, scanned, scheduler, clock = performance) {
+export function dshBuildScanner(collector, freeze, packHistory, scanned, scheduler, clock = performance, packed) {
   const replay = { checking: true }
   const pack = packHistory(freeze, replay)
-  let next = 0
+  const pages = packed?.open({ events: collector.values, tail: 0 })
+  let next = 0, aligned = true, through = 0
   function drain() {
     const events = collector.values
+    if (events.length !== next + 1) aligned = false
     for (; next < events.length; next++) {
       freeze(events[next])
       events[next] = pack(events[next])
+    }
+    if (pages && next - through >= 64) {
+      pages.sync({ pin: next })
+      through = next
     }
   }
   function begin(events) {
     if (events !== collector.values) throw new Error('JSONL restore replaced its event collector')
     drain()
+    if (pages) pages.sync({ pin: next })
     replay.pair = undefined
   }
   function release() {
@@ -157,7 +202,7 @@ export function dshBuildScanner(collector, freeze, packHistory, scanned, schedul
   async function checkAsync(events, bytes, steps, signal) {
     // One time budget for all three passes. A large nested call can cost more
     // than many ordinary rows, so check elapsed time rather than a row count.
-    const sliceMs = 16
+    const sliceMs = pages ? 4 : 16
     try {
       signal?.throwIfAborted()
       begin(events)
@@ -174,16 +219,21 @@ export function dshBuildScanner(collector, freeze, packHistory, scanned, schedul
       release()
     }
   }
-  return { drain, check, checkAsync }
+  return { drain, check, checkAsync, get aligned() { return aligned } }
 }
 
 const label = 'patch-ptc-history'
 const inject = fn => fn.toString().replaceAll('\r\n', '\n')
-const common = [`const dshHistoryBudget = ${historyBudget};`, inject(dshBuildReads), inject(dshBuildTrim)].join('\n')
+const shared = [inject(dshBuildBudget), inject(dshHistoryPool), 'const dshPool = dshHistoryPool();'].join('\n')
+const common = [shared, `const dshHistoryBudget = ${historyBudget};`, inject(dshBuildReads), inject(dshBuildTrim)].join('\n')
 const helper = dshBuildPtcHistory.toString().replaceAll('\r\n', '\n')
+const packedHelper = [inject(dshBuildPacked), 'const dshPages = dshPool && dshBuildPacked(globalThis.process.getBuiltinModule, dshPool);'].join('\n')
 const live = [
+  ...surfaceEdits,
   { name: 'session owner', from: 'var Session = class Session {',
-    to: `${helper}\nvar Session = class Session {\n\t#packPtc = dshBuildPtcHistory(deepFreeze);` },
+    to: `${helper}\n${shared}\n${packedHelper}\n${inject(dshBindActive)}\nvar Session = class Session {\n\t#packPtc = dshBuildPtcHistory(deepFreeze);` },
+  { name: 'active owner', from: 'this.firstLiveSeq = SessionLogOffset(this.log.length);',
+    to: 'this.firstLiveSeq = SessionLogOffset(this.log.length);\n\t\tdshBindActive(this, data, dshPool, dshPages);' },
   { name: 'single append', from: 'const event = createAppendEvent(snapshot, SessionSeq(this.log.length));',
     to: 'const event = this.#packPtc(createAppendEvent(snapshot, SessionSeq(this.log.length)));' },
   { name: 'batch append', from: '=> createAppendEvent(snapshot, SessionSeq(startSeq + index)))',
@@ -219,7 +269,37 @@ const v4 = [
   { name: 'delegate lifecycle pass', from: 'assertV4LifecycleRelationships(artifact, knownEventTypes);',
     to: 'yield* assertV4LifecycleRelationships(artifact, knownEventTypes);' },
 ]
+// Preserve the global unsupported-type pass before event adoption. Breaking
+// the list into independent chunks would change the first error reported.
+const validation = [
+  { name: 'preserve synchronous validation',
+    from: "function validateStoredEvents(meta, events, location) {\n\tfor (const event of events) {",
+    to: [
+      'function validateStoredEvents(meta, events, location) {',
+      '\tfor (const _ of dshStoredSteps(meta, events, location)) {}',
+      '\treturn events;', '}',
+      'Object.defineProperty(validateStoredEvents, \'dshSteps\', { value: dshStoredSteps });',
+      'function* dshStoredSteps(meta, events, location) {',
+      '\tfor (const event of events) {', '\t\tyield;',
+    ].join('\n') },
+  { name: 'adopt checked rows', from: "for (const [index, event] of events.entries()) events[index] = adoptSessionEvent(event);",
+    to: 'for (const [index, event] of events.entries()) { yield; events[index] = adoptSessionEvent(event); }' },
+]
+
 const cold = [
+  { name: 'notify after durable append', from: 'this.state.cursor += batch.length;',
+    to: 'this.state.cursor += batch.length;\n\t\tdshPool?.persisted(this.state);' },
+  { name: 'time-slice final event adoption', from: 'validateStoredEvents(parsed.meta, parsed.events, location);',
+    to: [
+      'if (!dshPool) validateStoredEvents(parsed.meta, parsed.events, location);',
+      'else {', '\tlet deadline = performance.now() + 4;',
+      '\tfor (const _ of validateStoredEvents.dshSteps(parsed.meta, parsed.events, location)) {',
+      '\t\tif (performance.now() < deadline) continue;',
+      '\t\tawait scheduler.yield();', '\t\tsignal?.throwIfAborted();',
+      '\t\tdeadline = performance.now() + 4;', '\t}', '\tsignal?.throwIfAborted();', '}',
+    ].join('\n\t\t') },
+  { name: 'cooperative frame budget', from: 'const ZSTD_DECODE_YIELD_INTERVAL_MS = 500;',
+    to: "const ZSTD_DECODE_YIELD_INTERVAL_MS = process.env.DSH_HISTORY_COOPERATIVE === '1' ? 4 : 500;" },
   { name: 'load native validation steps',
     from: 'import { assertReleasedV4Relationships, assertV4RowAdmission, historicalChildCatalogSource } from "@deepseek-ai/dsh-session-format-v3-to-v4";',
     to: 'import { dshBuildV4Steps, assertReleasedV4Relationships, assertV4RowAdmission, historicalChildCatalogSource } from "@deepseek-ai/dsh-session-format-v3-to-v4";' },
@@ -233,7 +313,9 @@ const cold = [
   { name: 'drop unused handoff on close', from: 'this.storage.releaseHandle(this, this.state.materialized);',
     to: 'this.state.dshFirstRead = void 0;\n\t\t\tthis.storage.releaseHandle(this, this.state.materialized);' },
   { name: 'backend read coordinator', from: 'coldLogMemo = /* @__PURE__ */ new Map();',
-    to: 'coldLogMemo = dshBuildMemo(COLD_LOG_MEMO_MAX_ENTRIES, dshHistoryBudget);\n\tdshRead = dshBuildReads();' },
+    to: ['coldLogMemo = dshBuildMemo(COLD_LOG_MEMO_MAX_ENTRIES, dshHistoryBudget, dshPool);',
+      'dshRead = dshBuildReads();', 'dshDisk = dshPool && dshBuildDisk(globalThis.process.getBuiltinModule, dshPool);',
+    ].join('\n\t') },
   // A full read returns a slice. Its owner retains that slice but the weak
   // memo points at the original stored log. Keep the two alive together only
   // during a full observation, without pinning a log from an individual event.
@@ -268,14 +350,19 @@ const cold = [
       'if (first?.revision === probe) return first;',
     ].join('\n\t\t') },
   { name: 'share stable snapshot', from: 'const { bytes, identity } = await readStableJsonlFile(path, signal);\n\t\treturn this.decodeStoredLog(path, expectedId, bytes, fileRevision(identity), signal);',
-    to: ['const large = Number(info.size) > dshHistoryBudget;',
+    to: ['const large = Number(info.size) > (dshPool ? 4 * 1024 * 1024 : dshHistoryBudget);',
       'return this.dshRead(expectedId, path, probe, signal, large, async shared => {',
+      '\tconst restore = async consume => {',
       "\tconst { bytes, identity, batch } = large && this.compression === 'zstd'",
       '\t\t? await dshBuildZstd(path, shared, { open, stat, revision: fileRevision, scan: scanZstdFrames,',
-      '\t\t\tconsume: (view, part) => this.readZstdPrefix(view, shared, part) })',
+      '\t\t\tconsume: consume ?? ((view, part) => this.readZstdPrefix(view, shared, part)) })',
       '\t\t: await readStableJsonlFile(path, shared);',
       '\tshared.throwIfAborted();',
       '\treturn this.decodeStoredLog(path, expectedId, bytes, fileRevision(identity), shared, batch);',
+      '\t};',
+      '\tif (!dshPool) return restore();',
+      '\tconst source = { id: expectedId, path, revision: probe, size: Number(info.size) };',
+      '\treturn dshPool.run(32 * 1024 * 1024, shared, () => dshRestoreIndexed(this, source, shared, restore, stat, fileRevision), true);',
       '});',
     ].join('\n\t\t') },
   { name: 'validate streamed snapshot', from: 'async decodeStoredLog(path, expectedId, buffer, revision, signal) {',
@@ -287,6 +374,8 @@ const cold = [
     to: ['async readZstdPrefix(buffer, signal, part) {', 'signal?.throwIfAborted();',
       'const { frames, tornStart } = part ?? scanZstdFrames(buffer);', 'signal?.throwIfAborted();',
       'let scanner = part?.scanner;', 'if (!scanner && frames.length === 0)'].join('\n\t\t') },
+  { name: 'index during validation', from: 'const decodedFrames = decoder.decode(buffer, frames);',
+    to: 'const nativeFrames = decoder.decode(buffer, frames);\n\t\t\tconst decodedFrames = part?.index ? dshIndexFrames(nativeFrames, frames, part, () => scanner) : nativeFrames;' },
   { name: 'consume header once', from: 'const headerFrame = decodedFrames.next();',
     to: 'let remainingFrames = frames.length;\n\t\t\tif (!scanner) {\n\t\t\tconst headerFrame = decodedFrames.next();' },
   { name: 'resume scanner', from: 'const scanner = new SessionLogScanner(headerFrame.value);\n\t\t\tlet remainingFrames = frames.length - 1;',
@@ -308,7 +397,7 @@ const cold = [
     '\tthis.coldLogMemo.delete(oldest);', '}',
   ].join('\n\t\t'), to: 'memoizeStoredLog(id, stored, bytes) {\n\t\tthis.coldLogMemo.set(id, stored, bytes);' },
   { name: 'scanner owner', from: 'this.restore = parsed.restore;',
-    to: 'this.restore = parsed.restore;\n\t\tthis.dshPtc = dshBuildScanner(this.restore.collector, freezeStoredEvent, dshBuildPtcHistory, dshScannedLogs, scheduler);' },
+    to: 'this.restore = parsed.restore;\n\t\tthis.dshPtc = dshBuildScanner(this.restore.collector, freezeStoredEvent, dshBuildPtcHistory, dshScannedLogs, scheduler, performance, dshPages);' },
   { name: 'pack settled rows', from: 'this.eventCount += 1;\n\t\tthis.committedBytes = endByte;',
     to: 'this.dshPtc.drain();\n\t\tthis.eventCount += 1;\n\t\tthis.committedBytes = endByte;' },
   { name: 'check all relationships',
@@ -323,7 +412,8 @@ const cold = [
       '\t\treturn this.dshResult(artifact);', '\t}', '\tdshResult(artifact) {',
     ].join('\n') },
   { name: 'restore', from: 'function freezeStoredEvents(events) {\n\tfor (const event of events) freezeStoredEvent(event);',
-    to: [helper, common, inject(dshBuildMemo), inject(dshBuildZstd), inject(dshBuildScanner),
+    to: [helper, common, packedHelper, inject(dshBuildMemo), inject(dshBuildZstd), inject(dshBuildScanner),
+      inject(dshBuildDisk), inject(dshIndexFrames), inject(dshRestoreIndexed),
       'const dshScannedLogs = new WeakMap();',
       'const dshReadSources = new WeakMap();',
       'function freezeStoredEvents(events) {',
@@ -338,8 +428,9 @@ const cold = [
 // including the physical prefix before any synthetic interrupted-turn closers.
 // A WeakMap keeps the association private and drops it with the observation.
 const persisted = [
+  ...restoreEdits,
   { name: 'read ownership', from: 'var ReadonlyPersistedSessionData = class extends ReadonlyArraySessionData {',
-    to: 'const dshFrozenReads = new WeakMap();\nvar ReadonlyPersistedSessionData = class extends ReadonlyArraySessionData {' },
+    to: inject(dshDrive) + '\nclass DshProjectionChange extends Error {}\nconst dshFrozenReads = new WeakMap();\nvar ReadonlyPersistedSessionData = class extends ReadonlyArraySessionData {' },
   { name: 'retain validated prefix',
     from: 'const data = new ReadonlyPersistedSessionData(log, this, { persistedEventCount: SessionLogOffset(stored.length) });',
     to: 'const data = new ReadonlyPersistedSessionData(log, this, { persistedEventCount: SessionLogOffset(stored.length) });\n\t\tif (read.eventState === "shared-frozen") dshFrozenReads.set(data, read);' },
@@ -388,7 +479,7 @@ const query = [
     'for (const [id, candidate] of this.cache) {',
     '\tif (candidate === keep || candidate.refs > 0) continue;',
     '\tthis.cache.delete(id);', '\tif (this.cache.size <= this.cacheCapacity) return;', '}',
-  ].join('\n\t\t'), to: 'evictPastCapacity(keep) {\n\t\tdshBuildTrim(this.cache, this.cacheCapacity, dshHistoryBudget, keep);' },
+  ].join('\n\t\t'), to: 'evictPastCapacity(keep) {\n\t\tdshBuildTrim(this.cache, this.cacheCapacity, dshHistoryBudget, keep, dshPool);' },
 ]
 const resume = [
   { name: 'confirm startup recovery', from: 'policy: policySchema.default("resume")',
@@ -398,6 +489,9 @@ const resume = [
 ]
 
 const targets = [
+  ['seed', 'core', 'session', seedEdits],
+  ['loop', 'core', 'agent-loop', loopEdits],
+  ['validation', 'session', 'session-persistence', validation],
   ['live', 'core', 'session-store', live],
   ['cold', 'session', 'session-persistence-jsonl', cold],
   ['persisted', 'session', 'session-data-persisted', persisted],
@@ -430,11 +524,27 @@ export function patchText(source, kind) {
     || !/^import \{ scheduler \} from ["']node:timers\/promises["'];?$/m.test(normalized))) {
     throw new Error(`${label}: unexpected cold read scheduler or scanLog call sites`)
   }
+  // Refuse a disconnected budget or a pause that no longer checks cancellation.
+  if (kind === 'cold') {
+    const frameLoop = [
+      'for (const plaintext of decodedFrames) {',
+      '\tsignal?.throwIfAborted();', '\tscanner.write(plaintext);', '\tremainingFrames -= 1;',
+      '\tif (remainingFrames > 0 && performance.now() >= yieldDeadline) {',
+      '\t\tawait scheduler.yield();', '\t\tsignal?.throwIfAborted();',
+      '\t\tyieldDeadline = performance.now() + ZSTD_DECODE_YIELD_INTERVAL_MS;',
+    ].join('\n\t\t\t')
+    if (countOccurrences(normalized, 'let yieldDeadline = performance.now() + ZSTD_DECODE_YIELD_INTERVAL_MS;') !== 1
+      || countOccurrences(normalized, frameLoop) !== 1) {
+      throw new Error(`${label}: unexpected Zstandard frame scheduling or cancellation`)
+    }
+  }
   const marked = edits.some(e => normalized.includes(e.to))
   if (marked) {
     const original = edits.reduceRight((s, edit) => s.replace(edit.to, () => edit.from), normalized)
     if (edits.some(e => countOccurrences(normalized, e.to) !== 1 || countOccurrences(original, e.from) !== 1)
-      || /function dshBuild(?:PtcHistory|Reads|Scanner)\(/.test(original)) throw new Error(`${label}: partial or duplicate ${kind} patch`)
+      || (kind !== 'seed' && /function dshBuild(?:PtcHistory|Reads|Scanner)\(/.test(original))) {
+      throw new Error(`${label}: partial or duplicate ${kind} patch`)
+    }
     return source
   }
   const { text, applied } = applyEditsToText(normalized, edits, label, kind)
@@ -455,17 +565,17 @@ function checkCollector(source) {
 
 function changes({ exists, read }, file, check) {
   checkCollector(read(file('session', 'session-format')))
-  const result = []
+  const result = new Map()
   for (const [kind, group, name] of targets) {
     let path = file(group, name)
     if (kind === 'live' && !exists(path)) path = file('core', 'session')
-    const before = read(path)
+    const before = result.get(path) ?? read(path)
     const after = patchText(before, kind)
     if (after === before) continue
     if (check) throw new Error(`${label}: missing ${kind} patch in ${path}`)
-    result.push({ path, after })
+    result.set(path, after)
   }
-  return result
+  return Array.from(result, ([path, after]) => ({ path, after }))
 }
 
 export function verifyHistory(fs) {

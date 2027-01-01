@@ -164,6 +164,41 @@ test('all client edits require unique anchors and complete, repeatable installat
   }
 })
 
+test('skill warmup waits for readiness without caching a preview as an empty catalog', async () => {
+  const file = 'packages/client/ui-skill/src/client/index.ts'
+  const anchor = clientEdits.find(e => e.file === file).from
+  const warm = patchClientText(file, anchor)
+  const source = [
+    'export function warm(sessions, fetches, fetchCatalog, session) {', warm, '}',
+  ].join('\n')
+  const runtime = await import('data:text/javascript,' + encodeURIComponent(source))
+  for (const mode of ['preview', 'open', 'error', 'child', 'cached', 'rejected']) {
+    const ready = Promise.withResolvers()
+    const calls = [], fetches = new Map()
+    if (mode === 'cached') fetches.set('id', {})
+    const state = { openState: 'loading' }
+    const sessions = {
+      subagentAddress: () => mode === 'child' ? {} : undefined,
+      async using(id, options, run) {
+        calls.push([id, options.source])
+        await ready.promise
+        if (mode === 'rejected') throw Error('released')
+        await run({ binding: { session: { getSnapshot: () => state } } })
+      },
+    }
+    const fetch = id => { calls.push(id); return { promise: Promise.resolve() } }
+    runtime.warm(sessions, fetches, fetch, { sessionId: 'id' })
+    const early = mode === 'child' || mode === 'cached' ? [] : [['id', 'skillCatalog']]
+    assert.deepEqual(calls, early)
+    state.openState = mode === 'error' ? 'error' : 'open'
+    if (mode === 'preview') state.dshOpenHistory = () => assert.fail('activated preview')
+    ready.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(calls, mode === 'open' ? [...early, 'id'] : early)
+    if (mode === 'preview') assert.equal(fetches.size, 0)
+  }
+})
+
 test('history preview resolves the card width inside the composer side clearance', () => {
   const root = 'packages/client/ui-conversation/src/client/skeleton/'
   const view = patchClientText(root + 'ConversationContent.tsx', '      {inputBar}')
