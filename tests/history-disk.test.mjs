@@ -482,8 +482,12 @@ test('file replacement, append, missing checksum and short reads fall back with 
   // Append changes size/mtime/ctime: identity check refuses before decoding.
   await appendFile(log.file, Buffer.from([1, 2, 3]))
   assert.equal(await disk.readRow(log.identity, 0), null)
-  // Replacement file at the same path: new inode/mtime refuses.
+  // Keep the old file alive so an equal-size replacement gets a distinct file
+  // identity even if both writes fall within one filesystem clock tick.
+  await rename(log.file, path.join(dir, 'previous.jsonl.zst'))
   const log2 = await writeLog(dir, [[0, 2]], { name: 'ident.jsonl.zst' })
+  assert.equal(log2.identity.path, log.identity.path)
+  assert.equal(log2.identity.size, log.identity.size)
   assert.equal(await disk.readRow(log.identity, 0), null)
   assert.notEqual(log2.identity.revision, log.identity.revision)
   // A new build for the replacement publishes under the new revision.
