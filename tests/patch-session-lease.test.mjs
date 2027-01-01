@@ -29,7 +29,14 @@ test('the session lease forwards the resolved Windows path to the shared lock on
   verifySessionLock(patched)
   const fixture = patched.replace(fileLock, 'const FileLock = { tryAcquire: path => path };')
   const { acquire } = await import('data:text/javascript;base64,' + Buffer.from(fixture).toString('base64'))
-  assert.equal(await acquire(link), join(process.platform === 'win32' ? realpathSync(dir) : link, 'session.lock'))
+  if (process.platform === 'win32') {
+    // The Windows runner may spell its temp directory as an 8.3 short path.
+    const direct = await acquire(dir)
+    assert.equal(direct, join(realpathSync.native(dir), 'session.lock'))
+    assert.equal(await acquire(link), direct)
+  } else {
+    assert.equal(await acquire(link), join(link, 'session.lock'))
+  }
   const single = lease.replaceAll('"', "'")
   verifySessionLock(patchSessionLock(single))
 })
