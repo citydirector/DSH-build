@@ -9,13 +9,12 @@ import { exportInterception } from '../ci/diag-desktop-rows.mjs'
 
 test('desktop smoke requests hidden modes and the original creator ID without changing picker rows', () => {
   const expected = ['standard', 'chat', 'ptc', 'minimal', 'cordis']
-  const presets = [{ id: 'ptc', isDefault: true }, { id: 'chat' }]
+  const presets = [{ id: 'ptc', isDefault: true }, { id: 'chat' }, { id: 'minimal' }]
   const standard = { id: 'standard' }
-  const minimal = { id: 'minimal', broken: 'missing plugin' }
-  const unavailable = { standard, minimal, cordis: standard }
+  const unavailable = { standard, cordis: standard }
   const rows = desktopSmokePresets({ presets, unavailable }, expected)
-  assert.deepEqual(rows, [...presets, standard, minimal, { id: 'cordis' }])
-  assert.equal(presets.length, 2)
+  assert.deepEqual(rows, [...presets, standard, { id: 'cordis' }])
+  assert.equal(presets.length, 3)
   assert.equal(unavailable.cordis.id, 'standard')
   const legacy = expected.map(id => ({ id }))
   assert.deepEqual(desktopSmokePresets({ presets: legacy }, expected), legacy)
@@ -23,13 +22,24 @@ test('desktop smoke requests hidden modes and the original creator ID without ch
 })
 
 test('desktop smoke rejects missing presets, wrong aliases and hidden public modes', () => {
-  const presets = [{ id: 'ptc' }, { id: 'chat' }]
-  for (const [id, row] of [['standard', undefined], ['minimal', { id: 'standard' }],
+  const presets = [{ id: 'ptc' }, { id: 'chat' }, { id: 'minimal' }]
+  for (const [id, row] of [['standard', undefined],
     ['cordis', { id: 'minimal' }], ['skadi', { id: 'skadi' }], ['ptc', { id: 'ptc' }], ['chat', { id: 'chat' }]]) {
     const roster = { presets: presets.filter(p => p.id !== id), unavailable: { [id]: row } }
     assert.throws(() => desktopSmokePresets(roster, [id]), new RegExp(id))
   }
   assert.throws(() => desktopSmokePresets({ presets: [] }, []), /agentPresets/)
+})
+
+test('desktop smoke always requires minimal in the selectable roster', () => {
+  const minimal = { id: 'minimal' }
+  const presets = [{ id: 'ptc' }]
+  const hidden = { presets, unavailable: { minimal } }
+  assert.throws(() => desktopSmokePresets(hidden), /minimal/)
+  for (const expected of [[], ['ptc'], ['ptc', 'minimal']]) {
+    assert.throws(() => desktopSmokePresets(hidden, expected), /minimal/)
+    assert.deepEqual(desktopSmokePresets({ presets: [...presets, minimal] }, expected), [...presets, minimal])
+  }
 })
 
 test('ensureDesktopProfile 按桌面版 initProfile 的形状建 profiles/desktop，已有的不动', () => {

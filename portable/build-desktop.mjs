@@ -232,6 +232,8 @@ function main() {
     log('4/7 + 5/7', 'building session migrator and packaging win-x64 (unsigned, dir)')
     mkdirSync(OUT_ROOT, { recursive: true })
     run('migrator', process.execPath, [join(HERE, 'build-migrator.mjs'), SOURCE, join(OUT_ROOT, 'migrate-sessions-v4.mjs')])
+    // Desktop packs web-app from this checkout. The npm distribution builds in a separate checkout.
+    run('preset', process.execPath, [join(HERE, 'patch-minimal-preset.mjs'), '--desktop-source', SOURCE])
     const packageEnv = {
       // 目录构建跳过安装器预检和 NSIS 准备，Windows 原生 helper 仍须单独构建。
       DSH_DESKTOP_SKIP_INSTALLER_TOOLCHAIN: '1',
@@ -297,6 +299,9 @@ function main() {
   // 迁移那一步抛 ERR_MODULE_NOT_FOUND（被 try/catch 降级成 warning，但迁移就永远不生效了）。
   mkdirSync(join(migratorTarget, 'lib'), { recursive: true })
   cpSync(join(HERE, 'lib', 'profile-compat.mjs'), join(migratorTarget, 'lib', 'profile-compat.mjs'))
+  run('verify', join(STAGE, PRODUCT_EXE), [
+    join(REPO, 'ci', 'check-legacy-preset.mjs'), migratorTarget, join(STAGE, 'resources', 'app.asar', 'dsh'),
+  ], { env: { ELECTRON_RUN_AS_NODE: '1' } })
   smokePluginRefresh()
   const updateExe = resolve(process.env.DSH_DESKTOP_UPDATE_EXE ?? join(HERE, 'update.exe'))
   if (existsSync(updateExe)) cpSync(updateExe, join(STAGE, 'update.exe'))

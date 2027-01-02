@@ -11,7 +11,7 @@
 //
 // 用法：node ci/smoke-desktop-presets.mjs --runtime <...\resources\app.asar\dsh>
 //         [--node <DeepSeek Harness.exe 或 node>] [--home <DSH_HOME>] [--timeout 180] [--only a,b]
-//         [--expect a,b]（可见预设，以及支持显式选择的传统、极简和创造模式旧编号）
+//         [--expect a,b]（可见预设，以及支持显式选择的传统模式和创造模式旧编号）
 //         [--performance official|fast]（按桌面启动策略设置宿主进程的可选开关）
 //         [--timings]（从 fork 到就绪、预设列表和首次建会话的累计毫秒数）
 //       node ci/smoke-desktop-presets.mjs --init-only --home <DSH_HOME>   只建 profiles/desktop（给 dsh plugin add 用）
@@ -81,14 +81,17 @@ export function verifyTrace(home) {
 }
 
 /** 保留显式请求的旧编号，让 session/create 验证隐藏预设和别名。 */
-export function desktopSmokePresets({ presets, unavailable }, expected) {
+export function desktopSmokePresets({ presets, unavailable }, expected = []) {
   if (!Array.isArray(presets) || presets.length === 0) throw new Error('agentPresets/list 一个预设都没有')
+  if (!presets.some(row => row.id === 'minimal')) {
+    throw new Error('预设 minimal 不在 agentPresets/list 的可选列表里')
+  }
   const rows = [...presets]
   for (const id of expected) {
     if (rows.some(row => row.id === id)) continue
     const target = id === 'cordis' ? 'standard' : id
     const row = unavailable?.[id]
-    if ((target !== 'standard' && target !== 'minimal') || row?.id !== target) {
+    if (target !== 'standard' || row?.id !== target) {
       throw new Error(`预设 ${id} 不在 agentPresets/list 里或映射错误`)
     }
     rows.push({ ...row, id })
@@ -123,6 +126,10 @@ async function main() {
   if (values.performance !== undefined) {
     if (!['official', 'fast'].includes(values.performance)) throw new Error('Unknown desktop startup preset')
     applyFlags(environment, preset(values.performance))
+    const expected = values.performance === 'official' ? '0' : '1'
+    if (environment.DSH_LAZY_HISTORY !== expected) {
+      throw new Error(`Desktop ${values.performance} must launch the Host with DSH_LAZY_HISTORY=${expected}`)
+    }
   }
   const scratch = mkdtempSync(join(tmpdir(), 'dsh-desktop-smoke-'))
   const home = values.home ? resolve(values.home) : join(scratch, 'home')

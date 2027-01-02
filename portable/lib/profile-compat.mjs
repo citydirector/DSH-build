@@ -8,15 +8,20 @@
 // 三条原则：
 //   1. 只按「新运行时自己的实际能力」判断（resolve 得到 / 包源码里确实有这个字段），
 //      不维护任何版本对照表 —— 上游下一版再改，这里不用动。
-//   2. 文本锚点，不 parse 也不 dump。这份文件里有用户手写的注释，YAML round-trip 会把它们全冲掉。
+//   2. 文本锚点编辑，解析结果仅用于校验。这份文件里有用户手写的注释，YAML round-trip 会把它们全冲掉。
 //   3. 幂等 + 保守：已经是目标状态就一个字节都不写；判据说不清（包解析不到、源码读不出）
 //      就原样保留并回报，绝不猜着改。改坏了用户起不来，比不改更糟。
 import { randomUUID } from 'node:crypto'
-import { readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 
 /** 一份 profile 配置里，我们认识并负责迁移的包。 */
+const PRESET_REGISTRY = '@deepseek-ai/dsh-agent-preset-registry'
+const WEB_APP = '@deepseek-ai/dsh-web-app'
+const PRESET = '@deepseek-ai/dsh-agent-preset'
+const CHAT_UI = '@deepseek-ai/dsh-client-ui-agent-preset'
 const SUBAGENT = '@deepseek-ai/dsh-tool-subagent'
 const PI_AI = '@deepseek-ai/dsh-llm-pi-ai'
 const PRESENTATION = '@deepseek-ai/dsh-agent-tool-presentation'
@@ -107,14 +112,36 @@ function isListItem(line) {
   return /^[ \t]*-[ \t]*\S/u.test(line) || /^[ \t]*-[ \t]*$/u.test(line)
 }
 
-/** A timeout may kill the migrator during a write. Publish each complete file in one rename. */
-function replaceConfig(file, text) {
-  // Preserve a profile that links out to a shared configuration file.
+// Only create a private backup when there is a write to publish. Keep the old bytes
+// independent of the target inode so a later in-place edit cannot alter the backup.
+function replaceConfig(file, original, text, backupDirectory, check = () => {}) {
   const target = realpathSync(file)
   const stage = `${target}.${randomUUID()}.tmp`
   const { mode } = statSync(target)
+  function verify() {
+    check()
+    if (realpathSync(file) !== target || !readFileSync(target).equals(Buffer.from(original))) {
+      throw new Error('配置已被其他进程修改，取消本次写入')
+    }
+  }
+  verify()
+  // A data root can itself be shared. Never follow a redirected backup subdirectory.
+  // A Windows junction can look like a directory to lstat even when the OS redirects it.
+  let directory = realpathSync.native(backupDirectory.root)
+  for (const segment of backupDirectory.parts) {
+    directory = join(directory, segment)
+    try { mkdirSync(directory, { mode: 0o700 }) } catch (error) {
+      if (error.code !== 'EEXIST') throw error
+    }
+    if (!lstatSync(directory).isDirectory() || relative(directory, realpathSync.native(directory)) !== '') {
+      throw new Error('配置备份目录不是独立目录')
+    }
+  }
+  const backup = join(directory, `${basename(file)}.${Date.now()}-${randomUUID()}.bak`)
+  writeFileSync(backup, original, { flag: 'wx', mode: 0o600, flush: true })
   try {
     writeFileSync(stage, text, { flag: 'wx', mode: mode & 0o777, flush: true })
+    verify()
     renameSync(stage, target)
   } catch (error) {
     if (error.code !== 'EEXIST') rmSync(stage, { force: true })
@@ -215,40 +242,95 @@ export function createRuntime(runtimeDirectory) {
 
   /**
    * 包入口源码（已构建的 lib/index.js 之类），用来确认某个 config 字段上游还认不认。
-   * 读不到返回 undefined —— 调用方必须把它当作「判断不了」，不是「没有」。
+   * 缺包或无法识别时返回 undefined。读取错误交给启动器重试，不缓存为缺包。
    */
   function sourceOf(name) {
     if (sources.has(name)) return sources.get(name)
     let manifestPath
     try {
       manifestPath = require.resolve(name + '/package.json')
-    } catch {
-      sources.set(name, undefined)
+    } catch (error) {
+      if (error.syscall && error.code !== 'ENOENT') throw error
       return undefined
     }
+    const source = optionalText(manifestPath)
+    if (source === undefined) return undefined
     let manifest
-    try {
-      manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
-    } catch {
-      sources.set(name, undefined)
-      return undefined
-    }
+    try { manifest = JSON.parse(source) } catch { return undefined }
     const directory = dirname(manifestPath)
     const candidates = [manifest.main, 'lib/index.js', 'dist/index.js'].filter((entry) => typeof entry === 'string')
     let text
     for (const candidate of candidates) {
-      try {
-        text = readFileSync(join(directory, candidate), 'utf8')
-        break
-      } catch {
-        // 换下一个候选
-      }
+      text = optionalText(join(directory, candidate))
+      if (text !== undefined) break
     }
-    sources.set(name, text)
+    if (text !== undefined) sources.set(name, text)
     return text
   }
 
-  return { resolvable, sourceOf }
+  // 旧版也提供 standard。只有内置声明把它设为 legacy 时，旧配置才需要开关。
+  function standardPreset() {
+    try {
+      return readFileSync(require.resolve('@deepseek-ai/dsh-web-app/presets/standard.patch.yml'), 'utf8')
+    } catch (error) {
+      if (error.code === 'MODULE_NOT_FOUND' || error.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED') return undefined
+      throw error
+    }
+  }
+
+  // Use the shipped loader only for parsing. Loading a profile also migrates its manifest.
+  const include = '@deepseek-ai/cordis-plugin-include'
+  const parse = resolvable(include) ? require(include).parseEntryYaml : undefined
+  const lock = '@deepseek-ai/dsh-atomic-write'
+  const withFileLock = resolvable(lock) ? require(lock).withFileLock : undefined
+
+  function chatAvailable() {
+    const source = sourceOf(CHAT_UI)
+    if (!parse || !source?.includes('chatEnabled')) return false
+    if (!/chatEnabled:\s*z[.]boolean\(\)[.]volatile\(\)/u.test(source) || !source.includes('config.chatEnabled.get()')) return false
+    const web = JSON.parse(readFileSync(require.resolve(WEB_APP + '/package.json'), 'utf8'))
+    const files = web.dsh?.bundle?.patch
+    if (!Array.isArray(files) || !files.includes('./cordis.patch.yml') || !files.includes('./presets/chat.patch.yml')) return false
+    const rows = files.flatMap(file => parse(readFileSync(require.resolve(WEB_APP + file.slice(1)), 'utf8')))
+    const entries = rows.flatMap(row => row.insert ?? [row])
+    const ui = entries.filter(row => row.id === 'ui-agent-preset')
+    const chat = entries.filter(row => row.id === 'preset-chat')
+    // A profile override replaces config wholesale. Never shadow an inherited setting.
+    return ui.length === 1 && ui[0].name === CHAT_UI && !ui[0].disabled && ui[0].config === undefined &&
+      chat.length === 1 && chat[0].name === PRESET && !chat[0].disabled && chat[0].config?.id === 'chat' &&
+      chat[0].config.availability === undefined && Array.isArray(chat[0].config.plugins)
+  }
+
+  // Inspect declarations without activating user plugins or invoking startup migrations.
+  function bundleOverrides(directory, bundles) {
+    if (!parse) return []
+    if (!resolvable('@deepseek-ai/dsh-app-boot')) throw new Error('缺少组合包解析器')
+    const { resolveBundleDir, bundlePatchPaths } = require('@deepseek-ai/dsh-app-boot')
+    const anchor = require.resolve('@deepseek-ai/dsh/package.json')
+    const extra = []
+    for (const name of bundles) {
+      if (name === WEB_APP || name === '@deepseek-ai/dsh-base' || name === CUA_BUNDLE) continue
+      let dir
+      try {
+        dir = resolveBundleDir('dsh', name, anchor, directory)
+      } catch (error) {
+        if (error.syscall && error.code !== 'ENOENT') throw error
+        continue // Uninstalled bundles are not mounted.
+      }
+      const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
+      if (!manifest.dsh?.bundle) continue
+      for (const file of bundlePatchPaths(dir, manifest.dsh.bundle)) {
+        // The portable CLI can ship the desktop host without its desktop-only overlay.
+        // App boot skips this unmountable bundle when loading a shared data root.
+        const desktopOverlay = name === '@deepseek-ai/dsh-desktop-host' && file === join(dir, 'cordis.patch.yml')
+        const body = desktopOverlay ? optionalText(file) : readFileSync(file, 'utf8')
+        if (body !== undefined) extra.push(...(parse(body) ?? []))
+      }
+    }
+    return extra
+  }
+
+  return { resolvable, sourceOf, standardPreset, chatAvailable, parse, withFileLock, bundleOverrides }
 }
 /**
  * 把 modelSelectionSettings 换成上游 dev 版认的三个键。
@@ -522,13 +604,149 @@ function migrateComputerUse(lines, changes, warnings, state) {
   return result
 }
 
+// Restrict edits to the scalar rows emitted by the settings editor. An identifier in a
+// comment, block scalar, inserted group or flow mapping is not a safe insertion point.
+function modeRow(lines, id, name, keys) {
+  const clean = line => line.replace(/[ \t]+#.*$/u, '').trimEnd()
+  const all = lines.map(clean)
+  const hits = all.filter(line => line.includes(id) && !line.trimStart().startsWith('#') && !/^ +name: /u.test(line))
+  if (!hits.length) return undefined
+  const rows = pluginBlocks(all).filter(row => row.width === 0 && row.id === id)
+  if (hits.length !== 1 || rows.length !== 1) return null
+  const { start, end } = rows[0]
+  const fields = new Map()
+  let config, indent, nested = false
+  for (let at = start + 1; at < end; at++) {
+    const line = all[at]
+    if (!line || line.trimStart().startsWith('#')) continue
+    const field = /^( +)([A-Za-z]+):(?: +(.+))?$/u.exec(line)
+    if (!field || fields.has(field[2])) return null
+    const [, spaces, key, value = ''] = field
+    fields.set(key, value)
+    if (spaces.length === 2) {
+      nested = key === 'config' && !value
+      if (nested) config = at
+      else if (key === 'disabled' && value === 'true') return { disabled: true }
+      else if (!(key === 'disabled' && value === 'false' || key === 'name' && unquote(value) === name)) return null
+    } else {
+      if (!nested || !keys.includes(key) || (indent && indent !== spaces)) return null
+      if (key.endsWith('Enabled') ? !/^(true|false)$/u.test(value) : !/^[\p{L}\p{N}_.-]+$/u.test(unquote(value))) return null
+      indent = spaces
+    }
+  }
+  return { fields, config, indent, end }
+}
+
+function standardAvailable(runtime, warn) {
+  const source = runtime.sourceOf(PRESET_REGISTRY)
+  if (source === undefined) return warn('读不到预设注册表，保留原模式设置')
+  if (!source.includes('legacyEnabled')) return
+  const preset = runtime.standardPreset?.()
+  if (preset === undefined) return warn('无法核实内置 standard 的可见性，保留原模式设置')
+  if (!/^([ ]+)id: standard\r?\n(?:\1order: \d+\r?\n)?\1availability: legacy$/mu.test(preset)) return
+  if (!/legacyEnabled:\s*z\.boolean\(\)\.default\(false\)/u.test(source) || !source.includes('this.config.legacyEnabled.get()')) {
+    return warn('无法确认传统模式开关的默认行为，保留原模式设置')
+  }
+  return true
+}
+
+// Include patches apply from bundles to profile to home. A custom declaration can
+// use another row id while claiming the same mode id inside config.
+function modeOwners(rows) {
+  const ids = new Set()
+  const seen = new Set()
+  function visit(row) {
+    if (!row || typeof row !== 'object' || seen.has(row)) return
+    seen.add(row)
+    // Dependency-only patches do not replace the built-in declaration or its visibility.
+    if (row.id && Object.keys(row).some(key => key !== 'id' && key !== 'inject')) ids.add(row.id)
+    if (row.id === 'standard' || row.id === 'chat') ids.add('preset-' + row.id)
+    if (row.config?.id && (!row.name || row.name === PRESET)) ids.add('preset-' + row.config.id)
+    if (Array.isArray(row.insert)) row.insert.forEach(visit)
+    if (Array.isArray(row.config)) row.config.forEach(visit)
+  }
+  rows.forEach(visit)
+  return ids
+}
+
+function restoreModes(lines, runtime, changes, warnings, options) {
+  if (options.skipModes || !lines.some(line => line.includes('agent-preset-registry'))) return
+  const warn = detail => { warnings.push({ kind: 'legacy-preset', detail }) }
+  const registry = modeRow(lines, 'agent-preset-registry', PRESET_REGISTRY, ['default', 'selectedDefault', 'legacyEnabled'])
+  if (registry === null) return warn('预设注册表有重复、非标准或复杂覆盖，保留原设置')
+  if (!registry?.indent) return
+  // A global VERSION + GLUE stamp may belong to another profile. The old Web and
+  // Desktop editor persisted the deployed standard default alongside any personal choice.
+  const deployed = unquote(registry.fields.get('default') ?? '')
+  const selected = unquote(registry.fields.get('selectedDefault') ?? '')
+  if (deployed !== 'standard' && selected !== 'standard') return
+  const chat = modeRow(lines, 'ui-agent-preset', CHAT_UI, ['chatEnabled'])
+  const shared = options.shared ?? ''
+  let inherited, local, before
+  try {
+    before = runtime.parse?.(lines.join('\n'))
+    const layers = options.bundleRows?.() ?? []
+    inherited = modeOwners([...layers, ...(runtime.parse?.(shared) ?? [])])
+    local = modeOwners(before ?? [])
+  } catch (error) {
+    if (error.syscall) throw error
+    return warn('无法核实组合包或配置结构，保留原模式设置')
+  }
+  const mentions = (id, text) => text.split(/\r?\n/u).some(line => !line.trimStart().startsWith('#') && line.includes(id))
+  const owned = id => inherited.has(id) || mentions(id, shared)
+  const custom = id => owned('preset-' + id) || local.has('preset-' + id) ||
+    !runtime.parse && lines.some(line => !line.trimStart().startsWith('#') && (line.includes('preset-' + id) || unquote(rowKey(line, 'id')?.value ?? '') === id))
+  const legacy = !options.sharedRegistry && !owned('agent-preset-registry') && !registry.fields.has('legacyEnabled') &&
+    !custom('standard') && standardAvailable(runtime, warn)
+  if (chat === null) warn('聊天偏好有重复、非标准或复杂覆盖，保留原聊天设置')
+  const reveal = deployed === 'standard' && chat !== null && !chat?.disabled && !chat?.fields.has('chatEnabled') &&
+    !owned('ui-agent-preset') && !custom('chat') && runtime.chatAvailable?.()
+  if (!legacy && !reveal) return
+  const edits = []
+  if (legacy) edits.push([registry.config + 1, registry.indent + 'legacyEnabled: true'])
+  if (reveal) {
+    if (!chat) edits.push([registry.end, '- id: ui-agent-preset', '  config:', '    chatEnabled: true'])
+    else if (chat.config === undefined) edits.push([chat.end, '  config:', '    chatEnabled: true'])
+    else edits.push([chat.config + 1, '    chatEnabled: true'])
+  }
+  const candidate = lines.slice()
+  for (const [at, ...insert] of edits.sort(([a], [b]) => b - a)) candidate.splice(at, 0, ...insert)
+  if (runtime.parse) {
+    // Check the semantic difference as well as the textual anchors. This catches aliases,
+    // escaped keys and duplicate mappings even when they look unrelated in the source.
+    const after = runtime.parse(candidate.join('\n'))
+    const catalog = rows => rows.filter(row => row?.id === 'agent-preset-registry')
+    const ui = rows => rows.filter(row => row?.id === 'ui-agent-preset')
+    if (!Array.isArray(before) || !Array.isArray(after) || catalog(before).length !== 1 ||
+        (reveal && (ui(before).length !== (chat ? 1 : 0) || ui(after).length !== 1))) return warn('配置与文本锚点不一致，保留原模式设置')
+    if (legacy) {
+      const entry = catalog(after)[0]
+      if (entry?.config?.legacyEnabled !== true) return warn('传统模式开关校验失败，保留原设置')
+      entry.config = { ...entry.config }
+      delete entry.config.legacyEnabled
+    }
+    if (reveal) {
+      const entry = ui(after)[0]
+      if (entry.config?.chatEnabled !== true) return warn('聊天模式开关校验失败，保留原设置')
+      if (!chat) after.splice(after.indexOf(entry), 1)
+      else if (chat.config === undefined) delete entry.config
+      else entry.config = null
+    }
+    if (!isDeepStrictEqual(before, after)) return warn('配置含关联或间接覆盖，保留原模式设置')
+  }
+  if (legacy) changes.push({ kind: 'legacy-preset', detail: '恢复原标准模式在新任务中的可见性，保留默认选择' })
+  if (reveal) changes.push({ kind: 'chat-preset', detail: '恢复聊天模式在新任务中的可见性，保留默认选择' })
+  return edits
+}
+
 /**
  * 迁移一份 cordis.patch.yml 的文本。
  * @param {string} text 原文
- * @param {{resolvable: (specifier: string) => boolean, sourceOf: (name: string) => string | undefined}} runtime
+ * @param {ReturnType<typeof createRuntime>} runtime
+ * @param {object} options 共享配置与组合包层的只读快照。
  * @returns {{text: string, changes: object[], warnings: object[]}}
  */
-export function migratePatchText(text, runtime) {
+export function migratePatchText(text, runtime, options = {}) {
   const { lines, crlf } = splitLines(text)
   const changes = []
   const warnings = []
@@ -687,7 +905,20 @@ export function migratePatchText(text, runtime) {
   const cua = { bundleNeeded: carriers.wantsBundle }
   current = migrateComputerUse(current, changes, warnings, cua)
 
-  return { text: current.join(crlf ? '\r\n' : '\n'), changes, warnings, needsBundle: cua.bundleNeeded }
+  // ── 6. 仅迁移来源明确的内置模式，保留个人默认与更高优先级的覆盖 ──
+  const newline = crlf ? '\r\n' : '\n'
+  let patched = changes.length ? current.join(newline) : text
+  const edits = restoreModes(current, runtime, changes, warnings, options)
+  if (edits) {
+    // Insert in reverse order. Keep every existing line ending, including mixed LF/CRLF.
+    const parts = patched.split(/(?<=\n)/u)
+    for (const [at, ...insert] of edits) {
+      const eol = parts[at - 1].match(/\r?\n$/u)?.[0]
+      parts.splice(at, 0, eol ? insert.join(eol) + eol : newline + insert.join(newline))
+    }
+    patched = parts.join('')
+  }
+  return { text: patched, changes, warnings, needsBundle: cua.bundleNeeded }
 }
 
 /**
@@ -697,7 +928,7 @@ export function migratePatchText(text, runtime) {
  * 那套「文本锚点」的理由在这里不成立）。读不出、结构不认识就只告警，绝不猜着改。
  * @returns {boolean} 是否真的改了文件
  */
-function ensureProfileBundle(profileDirectory, bundle, changes, warnings) {
+function ensureProfileBundle(profileDirectory, bundle, changes, warnings, backup) {
   const file = join(profileDirectory, 'package.json')
   let text
   try {
@@ -721,28 +952,68 @@ function ensureProfileBundle(profileDirectory, bundle, changes, warnings) {
   const bundles = Array.isArray(profile.bundles) ? profile.bundles : (profile.bundles = [])
   if (bundles.includes(bundle)) return false
   bundles.push(bundle)
-  replaceConfig(file, JSON.stringify(manifest, null, 2) + '\n')
+  replaceConfig(file, text, JSON.stringify(manifest, null, 2) + '\n', backup)
   changes.push({ kind: 'computer-use', detail: bundle + ' 加入 profile 的 dsh.profile.bundles（bundle 只认这个入口）' })
   return true
 }
 
-/**
- * 迁移一个 profile 目录：cordis.patch.yml 走文本迁移，package.json 只负责 bundles 清单。
- * 任一文件写盘成功都算变更。
- * @returns {{file: string, changed: boolean, changes: object[], warnings: object[]}}
- */
-export function migrateProfile(profileDirectory, runtime) {
-  const file = join(profileDirectory, 'cordis.patch.yml')
-  let text
-  try {
-    text = readFileSync(file, 'utf8')
-  } catch (error) {
+function optionalText(file) {
+  try { return readFileSync(file, 'utf8') } catch (error) {
     if (error.code !== 'ENOENT') throw error
-    return { file, changed: false, changes: [], warnings: [] }
   }
-  const result = migratePatchText(text, runtime)
-  // Keep the old YAML until any required manifest update has been published.
-  const bundled = result.needsBundle === true && ensureProfileBundle(profileDirectory, CUA_BUNDLE, result.changes, result.warnings)
-  if (result.text !== text) replaceConfig(file, result.text)
-  return { file, changed: bundled || result.text !== text, changes: result.changes, warnings: result.warnings }
+}
+
+// Older packages may lack dsh-atomic-write. Use the same exclusive PID file,
+// failing on contention instead of removing a lock of uncertain ownership.
+function exclusive(file, commit) {
+  const lock = file + '.lock'
+  writeFileSync(lock, `${process.pid}\n`, { flag: 'wx', mode: 0o600 })
+  try { return commit() } finally { rmSync(lock) }
+}
+
+/** Plan before locking so an unchanged profile has no filesystem writes, even on a forced run. */
+export async function migrateProfile(profileDirectory, runtime, options = {}) {
+  const file = join(profileDirectory, 'cordis.patch.yml')
+  const text = optionalText(file)
+  if (text === undefined) return { file, changed: false, changes: [], warnings: [] }
+  const manifest = join(profileDirectory, 'package.json')
+  const sharedFile = options.home && join(options.home, 'cordis.patch.yml')
+  const shared = sharedFile && optionalText(sharedFile)
+  const name = basename(profileDirectory)
+  let manifestSnapshot
+  const bundleRows = () => {
+    manifestSnapshot = optionalText(manifest)
+    if (!runtime.bundleOverrides) return []
+    if (manifestSnapshot === undefined) {
+      if (runtime.parse) throw new Error('缺少配置清单，无法核实内置模式')
+      return []
+    }
+    const bundles = JSON.parse(manifestSnapshot).dsh?.profile?.bundles
+    if (!Array.isArray(bundles) || !bundles.includes(WEB_APP)) throw new Error('缺少 Web 内置模式组合包')
+    return runtime.bundleOverrides(profileDirectory, bundles)
+  }
+  const result = migratePatchText(text, runtime, { ...options, shared, bundleRows,
+    skipModes: options.home && name !== 'web' && name !== 'desktop' })
+  const report = changed => ({ file, changed, changes: result.changes, warnings: result.warnings })
+  if (result.text === text && !result.needsBundle) return report(false)
+  const backup = options.home
+    ? { root: options.home, parts: ['.migrations', 'profile-backups', name] }
+    : { root: profileDirectory, parts: ['.profile-backups'] }
+  const checkShared = () => {
+    if (sharedFile && optionalText(sharedFile) !== shared) throw new Error('共享配置已变化，取消本次写入')
+  }
+  const commit = () => {
+    checkShared()
+    const current = optionalText(file)
+    if (!result.needsBundle && current === result.text) return { ...report(false), changes: [] }
+    if (current !== text || (manifestSnapshot !== undefined && optionalText(manifest) !== manifestSnapshot)) {
+      throw new Error('配置已被其他进程修改，取消本次写入')
+    }
+    const bundled = result.needsBundle && ensureProfileBundle(profileDirectory, CUA_BUNDLE, result.changes, result.warnings, backup)
+    if (result.text !== text) replaceConfig(file, text, result.text, backup, checkShared)
+    return report(Boolean(bundled || result.text !== text))
+  }
+  // Match ConfigEditor’s lock order. Always recheck our optimistic snapshot under both locks.
+  const lock = runtime.withFileLock ?? exclusive
+  return lock(manifest, () => sharedFile ? lock(sharedFile, commit) : commit())
 }

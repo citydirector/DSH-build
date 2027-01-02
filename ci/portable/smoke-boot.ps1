@@ -17,6 +17,8 @@ if ($LASTEXITCODE -ne 0) { throw "PTC 历史记录补丁不完整（退出码 $L
 if ($LASTEXITCODE -ne 0) { throw "按需浏览补丁不完整（退出码 $LASTEXITCODE）" }
 & portable\node\node.exe _build_repo\portable\patch-tool-schema.mjs portable\app\node_modules\@deepseek-ai --check
 if ($LASTEXITCODE -ne 0) { throw "模型路由补丁不完整（退出码 $LASTEXITCODE）" }
+& portable\node\node.exe _build_repo\ci\check-legacy-preset.mjs portable\app portable\app
+if ($LASTEXITCODE -ne 0) { throw "便携版会话模式迁移和菜单校验失败（退出码 $LASTEXITCODE）" }
 
 $env:DSH_HOME = Join-Path (Get-Location) "portable\data"
 $env:PATH = (Join-Path (Get-Location) "portable\node") + ";" + $env:PATH

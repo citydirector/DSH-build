@@ -46,6 +46,131 @@ function devRuntime() {
   })
 }
 
+const REGISTRY = '@deepseek-ai/dsh-agent-preset-registry'
+const registrySource = 'legacyEnabled: z.boolean().default(false).volatile()\nreturn availability === "legacy" && this.config.legacyEnabled.get()'
+const registryPatch = ['- id: agent-preset-registry', `  name: "${REGISTRY}"`, '  config:', '    default: standard'].join('\n')
+function legacyRuntime(source = registrySource, availability = 'legacy') {
+  return {
+    ...fakeRuntime({ sources: { [REGISTRY]: source } }),
+    standardPreset: () => `        id: standard\n        order: 3\n        availability: ${availability}\n`,
+  }
+}
+
+test('原标准模式恢复可见，保留自选、引号、注释和换行', () => {
+  for (const selected of ['', '    selectedDefault: personal', "    selectedDefault: 'other-mode' # preferred"]) {
+    const text = ["- id: 'agent-preset-registry' # modes", `  name: '${REGISTRY}'`, '  disabled: false',
+      '  config: # keep', '    # legacyEnabled: false', '    default: "standard" # previous', selected,
+      '# next', '- id: another', '  config:', '    legacyEnabled: false', ''].join('\r\n')
+    const result = migratePatchText(text, legacyRuntime())
+    assert.equal(result.text, text.replace('  config: # keep', '  config: # keep\r\n    legacyEnabled: true'))
+    assert.deepEqual(result.changes.map(c => c.kind), ['legacy-preset'])
+    assert.deepEqual(migratePatchText(result.text, legacyRuntime()).changes, [])
+  }
+  const explicit = '- id: agent-preset-registry\n  config:\n      default: ptc\n      selectedDefault: standard'
+  assert.equal(migratePatchText(explicit, legacyRuntime()).text, explicit.replace('config:', 'config:\n      legacyEnabled: true'))
+})
+
+test('已有传统开关、新安装、禁用行及不明确的覆盖保持原样', () => {
+  for (const text of [
+    ...['false', 'true', 'null'].map(v => registryPatch + '\n    legacyEnabled: ' + v),
+    registryPatch + '\n    "legacyEnabled": false', registryPatch.replace('standard', 'ptc'),
+    registryPatch.replace('standard', 'cordis'), registryPatch.replace(REGISTRY, 'custom'),
+    registryPatch.replace('  config:', '  disabled: true\n  config:'),
+    registryPatch.replace('  config:', '  config: &defaults'), registryPatch + '\n    <<: *defaults',
+    registryPatch + '\n' + registryPatch, registryPatch + '\n  config:\n    legacyEnabled: false',
+    registryPatch + '\n    default: other', registryPatch.replace('default:', 'nested:\n      default:'),
+    '- insert:\n' + registryPatch.split('\n').map(line => '    ' + line).join('\n'),
+    '- id: agent-preset-registry\n  config: { default: standard }',
+  ]) {
+    assert.equal(migratePatchText(text, legacyRuntime()).text, text)
+  }
+})
+
+test('只对内置 standard 确认为传统模式且注册表支持开关的运行时迁移', () => {
+  for (const runtime of [fakeRuntime(), legacyRuntime(''), legacyRuntime('legacyEnabled: z.boolean()'),
+    legacyRuntime(registrySource.replace('false', 'true')), legacyRuntime(registrySource, 'hidden'),
+    { ...legacyRuntime(), standardPreset: () => undefined }]) {
+    assert.equal(migratePatchText(registryPatch, runtime).text, registryPatch)
+  }
+  assert.ok(migratePatchText(registryPatch, fakeRuntime()).warnings.some(w => w.kind === 'legacy-preset'))
+})
+
+const fourModes = { ...legacyRuntime(), chatAvailable: () => true }
+const chatRow = '- id: ui-agent-preset'
+const chatOn = chatRow + '\n  config:\n    chatEnabled: true'
+const changesFor = (text, options) => migratePatchText(text, fourModes, options).changes.map(c => c.kind)
+
+test('旧默认可恢复两个开关，所有自选模式、换行和注释原样保留', () => {
+  for (const id of ['ptc', 'standard', 'minimal', 'chat', 'cordis', 'personal']) {
+    const text = registryPatch + `\n    selectedDefault: '${id}' # keep\n`
+    const expected = text.replace('  config:', '  config:\n    legacyEnabled: true') + chatOn + '\n'
+    for (const newline of ['\n', '\r\n']) {
+      const original = text.replaceAll('\n', newline)
+      const result = migratePatchText(original, fourModes)
+      assert.equal(result.text, expected.replaceAll('\n', newline))
+      assert.deepEqual(changesFor(result.text), [])
+      assert.equal(migratePatchText(result.text, stableRuntime()).text, result.text)
+    }
+  }
+})
+
+test('模式迁移保留各行原本的换行符，未改变配置时返回原文', () => {
+  const mixed = '# keep\r\n' + registryPatch + '\n'
+  const expected = mixed.replace('  config:', '  config:\n    legacyEnabled: true') + chatOn + '\n'
+  assert.equal(migratePatchText(mixed, fourModes).text, expected)
+  assert.equal(migratePatchText(expected, fourModes).text, expected)
+  assert.equal(migratePatchText(mixed, stableRuntime()).text, mixed)
+})
+
+test('补足漏迁的开关，保留每项显式设置和禁用行', () => {
+  for (const value of ['true', 'false']) {
+    const legacy = registryPatch + '\n    legacyEnabled: ' + value
+    const chat = '\n' + chatOn.replace('true', value)
+    assert.deepEqual(changesFor(legacy), ['chat-preset'])
+    assert.deepEqual(changesFor(registryPatch + chat), ['legacy-preset'])
+    assert.deepEqual(changesFor(legacy + chat), [])
+  }
+  assert.deepEqual(changesFor(registryPatch + '\n' + chatRow + '\n  disabled: true'), ['legacy-preset'])
+  assert.deepEqual(changesFor(registryPatch.replace('  config:', '  disabled: true\n  config:')), [])
+  const saved = registryPatch.replace('standard', 'ptc') + '\n    selectedDefault: standard'
+  assert.deepEqual(changesFor(saved), ['legacy-preset'])
+  assert.deepEqual(changesFor(registryPatch.replace('standard', 'ptc')), [])
+  assert.deepEqual(changesFor('[]\n'), [])
+  assert.deepEqual(changesFor(registryPatch, { skipModes: true }), [])
+  assert.equal(migratePatchText(registryPatch, stableRuntime()).text, registryPatch)
+})
+
+test('优先保护共享层、自定义预设和组合包覆盖，忽略仅追加依赖的补丁', () => {
+  assert.deepEqual(changesFor(registryPatch, { shared: chatOn }), ['legacy-preset'])
+  assert.deepEqual(changesFor(registryPatch, { shared: registryPatch }), ['chat-preset'])
+  assert.deepEqual(changesFor(registryPatch, { shared: '- id: preset-chat\n  disabled: true' }), ['legacy-preset'])
+  const bundled = (...rows) => changesFor(registryPatch, { bundleRows: () => rows })
+  const deps = ['preset-standard', 'preset-chat'].map(id => ({ id, inject: { required: ['example'] } }))
+  assert.deepEqual(bundled(...deps), ['legacy-preset', 'chat-preset'])
+  assert.deepEqual(bundled({ ...deps[0], disabled: true }), ['chat-preset'])
+  assert.deepEqual(bundled({ insert: [{ id: 'custom', name: '@deepseek-ai/dsh-agent-preset', config: { id: 'chat' } }] }), ['legacy-preset'])
+  assert.deepEqual(bundled({ group: true, config: [{ id: 'another', config: { id: 'standard' } }] }), ['chat-preset'])
+  assert.deepEqual(bundled({ id: 'ui-agent-preset', config: { future: 1 } }), ['legacy-preset'])
+  assert.deepEqual(changesFor(registryPatch + '\n- id: preset-standard\n  disabled: true'), ['chat-preset'])
+})
+
+test('聊天覆盖只修改可核实的简单行，复杂和重复行给出警告', () => {
+  const base = registryPatch + '\n    legacyEnabled: false\n'
+  for (const tail of ['', '\n  disabled: false', '\n  config:']) {
+    const result = migratePatchText(base + chatRow + tail, fourModes)
+    assert.deepEqual(result.changes.map(c => c.kind), ['chat-preset'])
+    assert.equal(result.text.match(/chatEnabled: true/gu).length, 1)
+    assert.deepEqual(changesFor(result.text), [])
+  }
+  for (const tail of ['\n  config: { chatEnabled: false }', '\n  config: &prefs', '\n  name: custom',
+    '\n  config:\n    chatEnabled: null', '\n  config:\n    other: keep', '\n' + chatRow]) {
+    const text = base + chatRow + tail
+    const result = migratePatchText(text, fourModes)
+    assert.equal(result.text, text)
+    assert.ok(result.warnings.length)
+  }
+})
+
 const DELEGATION_BLOCK = [
   '- id: tool-subagent-control',
   "  name: '@deepseek-ai/dsh-tool-subagent-control'",
@@ -285,25 +410,25 @@ test('CRLF 文件迁移后仍是 CRLF', () => {
   assert.equal(/[^\r]\n/u.test(result.text), false)
 })
 
-test('migrateProfile：写盘、返回变更、二次调用不再写', () => {
+test('migrateProfile：写盘、返回变更、二次调用不再写', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'profile-compat-'))
   writeFileSync(join(dir, 'cordis.patch.yml'), DELEGATION_BLOCK)
   const runtime = devRuntime()
-  const first = migrateProfile(dir, runtime)
+  const first = await migrateProfile(dir, runtime)
   assert.equal(first.changed, true)
   assert.equal(first.file, join(dir, 'cordis.patch.yml'))
   const written = readFileSync(join(dir, 'cordis.patch.yml'), 'utf8')
   assert.equal(written, migratePatchText(DELEGATION_BLOCK, runtime).text)
   assert.equal(written.includes(LIST_AGENTS), false)
-  const second = migrateProfile(dir, runtime)
+  const second = await migrateProfile(dir, runtime)
   assert.equal(second.changed, false)
   assert.deepEqual(second.changes, [])
 })
 
-test('migrateProfile：目录里没有 cordis.patch.yml 时安静返回', () => {
+test('migrateProfile：目录里没有 cordis.patch.yml 时安静返回', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'profile-compat-empty-'))
   mkdirSync(join(dir, 'nothing'))
-  const result = migrateProfile(dir, devRuntime())
+  const result = await migrateProfile(dir, devRuntime())
   assert.equal(result.changed, false)
   assert.deepEqual(result.changes, [])
   assert.deepEqual(result.warnings, [])
@@ -676,12 +801,12 @@ test('配置里已有 id: cua-bundle（name 不是 bundle）→ 旧行照样删�
   assert.equal(result.needsBundle, true)
 })
 
-test('migrateProfile：删掉旧链后把 bundle 写进 package.json 的 dsh.profile.bundles', () => {
+test('migrateProfile：删掉旧链后把 bundle 写进 package.json 的 dsh.profile.bundles', async () => {
   const dir = tempProfile({
     patch: [MCP_ROW, ''].join('\n'),
     manifest: { name: 'p', private: true, dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'], patchReload: 'live' } } },
   })
-  const result = migrateProfile(dir, plainRuntime())
+  const result = await migrateProfile(dir, plainRuntime())
   assert.equal(result.changed, true)
   const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
   assert.deepEqual(manifest.dsh.profile.bundles, ['@deepseek-ai/dsh-base', CUA_BUNDLE_NAME])
@@ -691,41 +816,41 @@ test('migrateProfile：删掉旧链后把 bundle 写进 package.json 的 dsh.pro
   assert.equal(carrierRows(patch), 0)
 })
 
-test('migrateProfile：bundle 已在 bundles 里时第二次什么都不写', () => {
+test('migrateProfile：bundle 已在 bundles 里时第二次什么都不写', async () => {
   const dir = tempProfile({
     patch: [MCP_ROW, ''].join('\n'),
     manifest: { name: 'p', dsh: { profile: { bundles: [CUA_BUNDLE_NAME] } } },
   })
-  const first = migrateProfile(dir, plainRuntime())
+  const first = await migrateProfile(dir, plainRuntime())
   assert.equal(first.changed, true)
-  const second = migrateProfile(dir, plainRuntime())
+  const second = await migrateProfile(dir, plainRuntime())
   assert.equal(second.changed, false)
   assert.deepEqual(second.changes, [])
 })
 
-test('migrateProfile：现场快照（毒行 + bundles 已含该包）→ 只删行，不动 package.json', () => {
+test('migrateProfile：现场快照（毒行 + bundles 已含该包）→ 只删行，不动 package.json', async () => {
   const dir = tempProfile({
     patch: ['- insert:', '    - id: cua-bundle', "      name: '@deepseek-ai/dsh-cua-bundle'", ''].join('\n'),
     manifest: { name: 'p', dsh: { profile: { bundles: [CUA_BUNDLE_NAME] } } },
   })
   const before = readFileSync(join(dir, 'package.json'), 'utf8')
-  const result = migrateProfile(dir, plainRuntime())
+  const result = await migrateProfile(dir, plainRuntime())
   assert.equal(result.changed, true)
   assert.equal(readFileSync(join(dir, 'cordis.patch.yml'), 'utf8').includes(CUA_BUNDLE_NAME), false)
   assert.equal(readFileSync(join(dir, 'package.json'), 'utf8'), before)
 })
 
-test('migrateProfile：package.json 读不动时只告警，patch.yml 照样修好', () => {
+test('migrateProfile：package.json 读不动时只告警，patch.yml 照样修好', async () => {
   const dir = tempProfile({ patch: [MCP_ROW, ''].join('\n') })
-  const result = migrateProfile(dir, plainRuntime())
+  const result = await migrateProfile(dir, plainRuntime())
   assert.equal(result.changed, true)
   assert.equal(readFileSync(join(dir, 'cordis.patch.yml'), 'utf8').includes(LEGACY_MCP), false)
   assert.match(warningText(result), /无法把 .* 写进 dsh\.profile\.bundles/u)
 })
 
-test('migrateProfile：package.json 没有 dsh.profile 段时告警，不硬造结构', () => {
+test('migrateProfile：package.json 没有 dsh.profile 段时告警，不硬造结构', async () => {
   const dir = tempProfile({ patch: [MCP_ROW, ''].join('\n'), manifest: { name: 'p' } })
-  migrateProfile(dir, plainRuntime())
+  await migrateProfile(dir, plainRuntime())
   assert.equal(JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).dsh, undefined)
 });
 

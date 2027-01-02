@@ -11,7 +11,7 @@
 //
 // 与会话代际迁移（app/migrate-sessions-v4.mjs）是同一套做法：
 //   便携版由 dsh-launcher.cs 的 RunProfileMigration 调起，桌面版由 dsh-portable-bootstrap.ts
-//   的 migrateProfilesOnce 用 ELECTRON_RUN_AS_NODE 调起；两者都按 VERSION 一次性打点。
+//   的 migrateProfilesOnce 用 ELECTRON_RUN_AS_NODE 调起。两者都按上游版本和构建补丁指纹打点。
 //
 // 用法：
 //   node migrate-profiles.mjs --home <DSH_HOME> --runtime <运行时目录> [--profile <名>]... [--force] [--quiet]
@@ -68,15 +68,15 @@ export function listProfileDirectories(home, only) {
 /**
  * 迁移全部（或指定的）profile。
  * 单个 profile 抛错只降级成一条 error，继续迁下一个 —— 一个坏掉的 profile 不该带走其它的。
- * @returns {{results: object[], failed: number}}
+ * @returns {Promise<{results: object[], failed: number}>}
  */
-export function migrateAllProfiles({ home, runtime, profiles, log = () => {} }) {
+export async function migrateAllProfiles({ home, runtime, profiles, log = () => {} }) {
   const runtime$ = createRuntime(runtime)
   const results = []
   let failed = 0
   for (const profile of listProfileDirectories(home, profiles)) {
     try {
-      const result = migrateProfile(profile.directory, runtime$)
+      const result = await migrateProfile(profile.directory, runtime$, { home })
       results.push({ profile: profile.name, ...result })
       for (const change of result.changes) log('  [' + profile.name + '] ' + change.detail)
       for (const warning of result.warnings) log('  [' + profile.name + '] 未处理：' + warning.detail)
@@ -90,7 +90,7 @@ export function migrateAllProfiles({ home, runtime, profiles, log = () => {} }) 
   return { results, failed }
 }
 
-export function main(argv = process.argv.slice(2), log = console.log) {
+export async function main(argv = process.argv.slice(2), log = console.log) {
   let options
   try {
     options = parseArgs(argv)
@@ -111,7 +111,7 @@ export function main(argv = process.argv.slice(2), log = console.log) {
   // createRuntime 自己会在运行时里 resolve 包；这里先兜一层，让它抛错时不至于连 profile 名都报不出来。
   let outcome
   try {
-    outcome = migrateAllProfiles({ home, runtime, profiles: options.profiles, log })
+    outcome = await migrateAllProfiles({ home, runtime, profiles: options.profiles, log })
   } catch (error) {
     console.error('配置迁移未执行：' + (error instanceof Error ? error.message : String(error)))
     return 1
@@ -126,5 +126,5 @@ export function main(argv = process.argv.slice(2), log = console.log) {
 
 // 只有真被当脚本跑时才执行 —— 单测里 import 本文件不该动盘。
 if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
-  process.exitCode = main()
+  process.exitCode = await main()
 }
