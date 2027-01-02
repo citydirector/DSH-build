@@ -29,16 +29,16 @@ const custom = overrides => ({ ...fast, mode: 'custom', overrides })
 const enabled = pref => [...resolveFlags(pref)].filter(([, on]) => on).map(([key]) => key)
 
 test('original mode clears inherited options only, including Windows case variants', () => {
-  assert.equal(options.length, 19)
-  assert.equal(new Set(options.map(o => o.key)).size, 19)
+  assert.equal(options.length, 20)
+  assert.equal(new Set(options.map(o => o.key)).size, 20)
   assert.equal(groups.length, 5)
   assert.deepEqual(enabled(preset()), [])
   const keep = { DSH_HOME: 'data', DSH_DESKTOP_REQUIRE_PERSISTENCE: '1', DSH_HISTORY_BUDGET_MIB: '128' }
   const env = { ...keep, ...Object.fromEntries(options.map(o => [o.key.toLowerCase(), '1'])) }
   applyFlags(env, preset())
-  assert.deepEqual(env, keep)
+  assert.deepEqual(env, { ...keep, DSH_LAZY_HISTORY: '0' })
   applyFlags(env, fast)
-  assert.equal(enabled(fast).length, 16)
+  assert.equal(enabled(fast).length, 17)
   for (const { key, group } of options) {
     assert.equal(env[key], group === 'diagnostics' ? undefined : '1')
     for (const dict of [perfEn, perfZh]) {
@@ -47,7 +47,56 @@ test('original mode clears inherited options only, including Windows case varian
     }
   }
   applyFlags(env, preset())
-  assert.deepEqual(env, keep)
+  assert.deepEqual(env, { ...keep, DSH_LAZY_HISTORY: '0' })
+})
+
+test('read-only browsing overrides inherited values independently of managed history', () => {
+  for (const base of ['official', 'fast']) {
+    for (const override of [undefined, true, false]) {
+      const overrides = override === undefined ? {} : { DSH_LAZY_HISTORY: override }
+      const pref = parsePreference({ mode: 'custom', base, overrides })
+      const expected = override ?? (base === 'fast')
+      assert.equal(resolveFlags(pref).get('DSH_LAZY_HISTORY'), expected)
+      for (const inherited of [undefined, '0', '1', 'invalid']) {
+        const env = { DSH_LAZY_HISTORY: inherited, dsh_lazy_history: '1' }
+        applyFlags(env, pref)
+        assert.equal(env.DSH_LAZY_HISTORY, expected ? '1' : '0')
+        assert.ok(!Object.hasOwn(env, 'dsh_lazy_history'))
+        assert.equal(env.DSH_HISTORY_MANAGED, base === 'fast' ? '1' : undefined)
+      }
+    }
+  }
+})
+
+test('old preferences follow their base, recovery and forced launches leave disk intact', async t => {
+  const dir = scratch(t)
+  const current = async args => {
+    const env = { DSH_LAZY_HISTORY: '1' }
+    applyFlags(env, (await open(dir, args)).current)
+    return env.DSH_LAZY_HISTORY
+  }
+  for (const preference of [preset(), fast, custom({ DSH_HISTORY_MANAGED: false }),
+    { ...preset(), mode: 'custom', overrides: { DSH_HISTORY_IO: true } }]) {
+    const old = JSON.stringify({ version: 1, preference })
+    put(settingsPath(dir), old)
+    assert.equal(await current([]), preference.base === 'fast' ? '1' : '0')
+    assert.equal(await current(['--dsh-fast']), '1')
+    assert.equal(await current(relaunchArgs(['--dsh-fast'], true)), '0')
+    assert.equal(readFileSync(settingsPath(dir), 'utf8'), old)
+  }
+  await (await open(dir)).save(custom({ DSH_LAZY_HISTORY: false }))
+  assert.equal(await current([]), '0')
+  await (await open(dir)).save({ ...preset(), mode: 'custom', overrides: { DSH_LAZY_HISTORY: true } })
+  assert.equal(await current([]), '1')
+})
+
+test('both desktop dictionaries cover the same controls and keep the saved fast id', () => {
+  assert.deepEqual(Object.keys(perfZh).sort(), Object.keys(perfEn).sort())
+  assert.equal(perfZh['performance.fast'], '优化')
+  assert.equal(perfEn['performance.fast'], 'Optimized')
+  assert.match(perfZh['performance.DSH_LAZY_HISTORY'], /只读浏览/u)
+  assert.match(perfEn['performance.DSH_LAZY_HISTORY'], /read.only/i)
+  assert.equal(options.find(row => row.group === 'history').key, 'DSH_LAZY_HISTORY')
 })
 
 test('overrides respect dependencies and remain editable when inactive', () => {
@@ -128,6 +177,40 @@ test('damaged files fall back without rewriting and explicit reset requires conf
   assert.equal(confirmations, 3)
   assert.deepEqual((await open(dir)).current, preset())
   assert.equal(readFileSync(other, 'utf8'), 'untouched')
+})
+
+test('reset uses the startup locale, preferring the desktop cache to ordered system languages', async () => {
+  const { from, to } = EDITS.find(edit => edit.name === 'load before Host initialization')
+  const body = [
+    'export async function boot({ app, dialog, windowsLanguage, resolveDesktopLocale, resolveDesktopStartupLocale }) {',
+    '  const process = { argv: [], env: {} }',
+    '  const openPerformanceSettings = async (dir, args, save, confirm) => ({ current: await confirm() })',
+    '  const applyFlags = (env, confirmed) => { env.confirmed = confirmed }',
+    to.slice(from.length),
+    '  return process.env.confirmed',
+    '}',
+  ].join('\n')
+  const { boot } = await import('data:text/javascript,' + encodeURIComponent(body))
+  for (const [cache, system, zh] of [[undefined, 'zh-TW', true], [undefined, 'en-US', false],
+    ['zh-CN', 'en-US', true], ['en', 'zh-CN', false]]) {
+    let reads = 0, prompt
+    const confirmed = await boot({
+      windowsLanguage: cache,
+      app: { getPath: () => '', getPreferredSystemLanguages: () => { reads++; return ['xx', system] } },
+      resolveDesktopLocale: id => ({ id }),
+      resolveDesktopStartupLocale: (preference, languages) => {
+        assert.equal(preference, null)
+        assert.deepEqual(languages, ['xx', system])
+        return { id: languages[1] }
+      },
+      dialog: { showMessageBox: options => { prompt = options; return { response: 0 } } },
+    })
+    assert.equal(reads, cache === undefined ? 1 : 0)
+    assert.deepEqual(prompt.buttons, zh ? ['取消', '重置'] : ['Cancel', 'Reset'])
+    assert.match(prompt.message, zh ? /官方原版/u : /original mode/i)
+    assert.match(prompt.detail, zh ? /会话/u : /sessions/i)
+    assert.equal(confirmed, false)
+  }
 })
 
 test('an unavailable reset dialog starts in original mode without touching saved preferences', async t => {
@@ -258,8 +341,8 @@ test('packaged launchers validate the build, carry only a switch and reject stal
   put(join(root, 'VERSION'), 'abc123\n')
   put(join(root, 'GLUE'), 'def456\n')
   const methods = ['get', 'save', 'restart'].map(method => 'dsh-desktop:performance-' + method).join(' ')
-  const read = path => path === 'lib/main.js' ? `${methods} dsh-performance.json --dsh-fast --dsh-normal --dsh-reset-performance DSH_DESKTOP_FAST_BOOT`
-    : path === 'lib/preload-app.cjs' ? methods : 'dsh-performance performance.nav performanceSettings DSH_DESKTOP_FAST_BOOT'
+  const read = path => path === 'lib/main.js' ? `${methods} dsh-performance.json --dsh-fast --dsh-normal --dsh-reset-performance DSH_DESKTOP_FAST_BOOT DSH_LAZY_HISTORY`
+    : path === 'lib/preload-app.cjs' ? methods : 'dsh-performance performance.nav performanceSettings DSH_DESKTOP_FAST_BOOT performance.DSH_LAZY_HISTORY.help'
   for (const [name, text] of performanceLaunchers('abc123', 'def456')) {
     assert.doesNotMatch(text, /set .?DSH_/i)
     assert.ok(text.includes(name === 'DSH-Fast.cmd' ? '--dsh-fast' : '--dsh-normal'))
@@ -269,6 +352,10 @@ test('packaged launchers validate the build, carry only a switch and reject stal
   verifyPerformance(root, read)
   assert.throws(() => verifyPerformance(root, path => path.includes('preload') ? '' : read(path)), /performance-get/)
   assert.throws(() => verifyPerformance(root, path => path.includes('client') ? '' : read(path)), /settings section/)
+  for (const part of ['lib/main.js', 'dsh-client-ui-settings-general']) {
+    assert.throws(() => verifyPerformance(root, path => path.includes(part) ? read(path).replace('DSH_LAZY_HISTORY', '') : read(path)),
+      /DSH_LAZY_HISTORY/)
+  }
   if (process.platform === 'win32') {
     const check = (name, expected) => {
       const run = spawnSync('cmd.exe', ['/d', '/c', name, '--check'], { cwd: root, stdio: 'ignore', timeout: 5000 })

@@ -35,7 +35,10 @@ export const EDITS = [
       "  const performanceSettings = await openPerformanceSettings(app.getPath('userData'), process.argv.slice(1),",
       '    (path, text) => withFileLock(path, async () => { await writeFileAtomic(path, text, { mode: 0o600 }) }),',
       '    async () => {',
-      "      const zh = currentDesktopLocale().id.startsWith('zh')",
+      '      const resetLocale = windowsLanguage === undefined',
+      '        ? resolveDesktopStartupLocale(null, app.getPreferredSystemLanguages())',
+      '        : resolveDesktopLocale(windowsLanguage)',
+      "      const zh = resetLocale.id.startsWith('zh')",
       '      const answer = await dialog.showMessageBox({',
       "        type: 'question', defaultId: 0, cancelId: 0, noLink: true,",
       "        buttons: zh ? ['取消', '重置'] : ['Cancel', 'Reset'],",
@@ -172,10 +175,10 @@ export function verifyPerformance(stage, read) {
     const channel = `dsh-desktop:performance-${method}`
     if (!mainCode.includes(channel) || !preloadCode.includes(channel)) throw new Error(`Missing ${channel}`)
   }
-  for (const marker of ['dsh-performance.json', '--dsh-fast', '--dsh-normal', '--dsh-reset-performance', 'DSH_DESKTOP_FAST_BOOT']) {
+  for (const marker of ['dsh-performance.json', '--dsh-fast', '--dsh-normal', '--dsh-reset-performance', 'DSH_DESKTOP_FAST_BOOT', 'DSH_LAZY_HISTORY']) {
     if (!mainCode.includes(marker)) throw new Error(`Missing startup policy ${marker}`)
   }
-  for (const marker of ['dsh-performance', 'performance.nav', 'performanceSettings', 'DSH_DESKTOP_FAST_BOOT']) {
+  for (const marker of ['dsh-performance', 'performance.nav', 'performanceSettings', 'DSH_DESKTOP_FAST_BOOT', 'performance.DSH_LAZY_HISTORY.help']) {
     if (!clientCode.includes(marker)) throw new Error(`Missing settings section ${marker}`)
   }
   const version = readFileSync(join(stage, 'VERSION'), 'utf8').trim()

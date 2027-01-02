@@ -4,6 +4,7 @@ export type Mode = Preset | 'custom'
 export const groups = ['startup', 'history', 'resources', 'sending', 'diagnostics'] as const
 type Group = typeof groups[number]
 
+const lazy = 'DSH_LAZY_HISTORY'
 const managed = 'DSH_HISTORY_MANAGED'
 const pages = 'DSH_HISTORY_PAGE_BATCH'
 const durable = 'DSH_DESKTOP_DURABLE_PROMPTS'
@@ -12,6 +13,7 @@ const durable = 'DSH_DESKTOP_DURABLE_PROMPTS'
 const definitions = [
   ['DSH_DESKTOP_ASYNC_MCP', 'startup'],
   ['DSH_DESKTOP_FAST_BOOT', 'startup'],
+  [lazy, 'history'],
   [managed, 'history'],
   ['DSH_HISTORY_COOPERATIVE', 'history'],
   ['DSH_HISTORY_SLICE', 'history'],
@@ -105,5 +107,9 @@ export function launchChoice(args: readonly string[]): { force?: Preset; reset: 
 /** Limit changes to the launch process and its Host. Never touch persistence or unrelated settings. */
 export function applyFlags(env: Record<string, string | undefined>, value: Preference): void {
   for (const name of Object.keys(env)) if (known.has(name.toUpperCase())) delete env[name]
-  for (const [key, on] of resolveFlags(value)) if (on) env[key] = '1'
+  for (const [key, on] of resolveFlags(value)) {
+    if (on) env[key] = '1'
+    // The standalone Host enables read-only browsing when the variable is absent.
+    else if (key === lazy) env[key] = '0'
+  }
 }

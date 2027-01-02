@@ -2,7 +2,7 @@
 #
 # 静态检查只能确认插件行能解析。使用 Electron 从归档里启动 Desktop Host，
 # 逐个检查可见预设、隐藏预设及兼容别名的实际挂载与新建会话。
-# 原版、快速和诊断对照各用一个全新数据目录。额外的插件及目录联接诊断只发警告。
+# 原版、优化和诊断对照各用一个全新数据目录。额外的插件及目录联接诊断只发警告。
 # 失败时输出并入 _smoke-desktop.log（Upload desktop smoke log on failure 上传）。
 $ErrorActionPreference = 'Stop'
 
@@ -18,9 +18,9 @@ $code = $LASTEXITCODE
 if ($code -ne 0) { throw "桌面版预设冒烟失败（退出码 $code）：Desktop Host 上有内置预设挂载失败或新建会话失败，详见上方输出" }
 Write-Host '桌面版内置预设冒烟通过（Desktop Host 全部预设可挂载、可新建会话）'
 
-# Exercise the actual fast preset independently of the trace-specific checks below.
+# Exercise the Optimized preset independently of the trace-specific checks below.
 & node _build_repo\ci\smoke-desktop-presets.mjs --performance fast --timings --node $exe --runtime $runtime --expect 'standard,chat,ptc,minimal,cordis' *>&1 | Tee-Object -FilePath $log -Append
-if ($LASTEXITCODE -ne 0) { throw "Desktop fast preset smoke failed ($LASTEXITCODE)" }
+if ($LASTEXITCODE -ne 0) { throw "Desktop Optimized preset smoke failed ($LASTEXITCODE)" }
 
 # Exercise opt-in scheduling and builtin lookup without changing later plugin diagnostics.
 $optIn = @(
