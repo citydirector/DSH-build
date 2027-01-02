@@ -41,6 +41,7 @@ Upstream ships installers, writes to the user profile, and has a few problems th
 | `dsh plugin` works in portable | Upstream's CLI expects pnpm on PATH; the portable package only had node, so `dsh plugin` always failed with "pnpm was not found". It now ships pnpm (upstream's version) | 🟢 | `dsh-plugin-cli.mjs` · `assemble-runtime.ps1` |
 | No "new version available" nag from pnpm | The bundled pnpm's update-notifier phones home after `install` / `add` and suggests upgrading, but the shipped version is pinned to upstream and must not be bumped on its own (`12.x` fails `pnpm run` inside the workspace). Both pnpm entry points — portable `dsh plugin` and the desktop plugin panel — set `PNPM_CONFIG_UPDATE_NOTIFIER=false` | 🟢🔵 | `dsh-plugin-cli.mjs` · `patch-desktop-pnpm-notifier.mjs` (source) |
 | Session migration v2/v3 → v4 | Upstream's migrator bundled into one file, run once per version on first start; skipped in milliseconds when everything is already v4 | 🟢🔵 | `build-migrator.mjs` · `dsh-launcher.cs` |
+| Restore built-in session modes | Expose Minimal at build time. On upgrade, restore missing Legacy and Chat preferences for recognized older profiles while preserving saved defaults. | 🟢🔵 | `patch-minimal-preset.mjs` · `migrate-profiles.mjs` · `lib/profile-compat.mjs` |
 | Desktop's standalone Node follows the build | Upstream pins `primary-runtime`'s standalone Node (the one `load_workspace_dependencies` hands to the agent, and the one plugin child processes get via `BILLION_CONTEXT_NODE`) at 24.22.3. It now follows the Node the build ran on — CI's `engines.node` line, currently 26 — with hashes taken from that release's official `SHASUMS256.txt`; it only ever upgrades. The desktop host and plugins themselves still run on Electron's built-in Node (24.22.3 in Electron 44), which follows upstream's Electron | 🔵 | `patch-desktop-node-runtime.mjs` (source) |
 
 ### 3. Official features, bundled
@@ -66,7 +67,7 @@ Upstream ships installers, writes to the user profile, and has a few problems th
 | Long session recovery | Pack nested tool fields as records are decoded. Validation reuses one decoded argument and yields between events. Later reads reuse at most two expanded objects per history during synchronous access. Keep the original snapshot available to background activation while a reader holds it. Check the revision before reuse and queue large files. Keep the full on-disk history. | 🟢🔵 | `patch-ptc-history.mjs` (built) |
 | Cooperative frame decoding | `DSH_HISTORY_COOPERATIVE=1` checks for a yield after 4 ms at frame boundaries during Zstandard restore. The default budget remains 500 ms. | 🟢🔵 | `patch-ptc-history.mjs` (built) |
 | Managed history | Share cache and I/O limits, compress cold event payloads and index validated frames for browsing. | 🟢🔵 | `patch-ptc-history.mjs` and `patch-lazy-history.mjs` |
-| Browse large sessions on demand | For idle, unbranched V4 Zstandard logs from 8 MiB (2 MiB with managed history), the Web client requests up to 12 recent messages. Automatic skill lookup waits for a full opening or an explicit request. Use **Load earlier** to browse older pages. **Open fully**, sending a message or requesting slash commands restores the session and plugin state. Plugins that explicitly request an Agent can still trigger native recovery. Custom read paths, changed files and unsupported windows use native recovery. Set `DSH_LAZY_HISTORY=0` before starting to disable browsing. | 🟢🔵 | `patch-lazy-client.mjs` · `patch-lazy-history.mjs` |
+| Browse large sessions on demand | For idle, unbranched V4 Zstandard logs from 8 MiB (2 MiB with managed history), the Web client requests up to 12 recent messages. Previews skip automatic skill lookup. Typing `/` requests commands and skills without waiting for the full history to reload. Use **Load earlier** to browse older pages. **Open fully**, sending a message or requesting slash commands restores the session and plugin state. Plugins that explicitly request an Agent can still trigger native recovery. Custom read paths, changed files and unsupported windows use native recovery. On desktop, the performance preset controls this feature. Standalone Web and portable hosts enable it by default and honor `DSH_LAZY_HISTORY=0` at launch. | 🟢🔵 | `patch-lazy-client.mjs` · `patch-lazy-history.mjs` |
 | Startup and performance | Desktop settings page with Original as the default, per-option overrides, confirmed reset and one-time recovery. | 🔵 | `patch-desktop-performance.mjs` (source) |
 | Optional desktop startup | Set `DSH_DESKTOP_ASYNC_MCP=1` to let eligible optional MCP servers finish connecting after startup. Tools may appear later. `DSH_DESKTOP_STARTUP_TRACE=1` records bounded phase timings under `DSH_HOME`. Both switches default to off. | 🔵 | `patch-desktop-startup.mjs` |
 | Desktop session safety | The bundled persistent session service checks its storage provider and write handle before returning new or restored sessions. Missing storage raises an error. | 🔵 | `patch-desktop-persistence.mjs` |
@@ -106,25 +107,34 @@ The portable build takes the `pnpm deploy` route: deploy → fill deps → built
 
 ## Using it
 
+**Session modes after an update**
+
+A fresh desktop or web profile offers Agent (`ptc`) and Minimal (`minimal`). Minimal uses the bundled tools and permissions. To show Chat (`chat`) or Legacy (`standard`), open **Settings → Session modes → Advanced settings**.
+
+On the first launch after a runtime or build update, a profile with the old deployed `default: standard` can regain all four modes. Startup adds missing `legacyEnabled` and `chatEnabled` preferences independently when the runtime supports them. A saved `selectedDefault: standard` alone can restore Legacy only. A version stamp alone enables neither. Existing switches, disabled entries, shared overrides and custom definitions take precedence. Your saved default and existing sessions stay intact. Ambiguous declarations are reported and left alone.
+
+Before replacing a changed file, startup saves its original bytes under `data/.migrations/profile-backups/<profile>/`. An unchanged file gets no backup. After a write conflict, I/O failure or timeout, the next launch retries. To restore a backup, close both apps, save a copy of the current file, then copy the matching backup to its original filename in `data/profiles/<profile>/`. The portable launcher also supports `dsh.exe --migrate-profiles` for a manual check.
+
 The desktop host requires working storage for new and resumed sessions using the bundled persistence service. If storage is unavailable, check the storage plugin and restart before retrying. `DSH_DESKTOP_REQUIRE_PERSISTENCE=0` restores the previous fallback for intentional in-memory setups. Unsaved sessions can disappear on exit. If storage changes during a fork, the new session may already be saved. Check the session list before retrying.
 
-With `DSH_DESKTOP_ASYNC_MCP=1`, the model sees connection status for deferred servers and the host can evict rebuildable history caches under memory pressure. `DSH_DESKTOP_STARTUP_TRACE=1` also reports anonymous connection states, session writer checks and memory pressure. Both options are off by default.
+With `DSH_DESKTOP_ASYNC_MCP=1`, the model sees connection status for deferred servers and the host can evict rebuildable history caches under memory pressure. `DSH_DESKTOP_STARTUP_TRACE=1` also reports anonymous connection states, session writer checks and memory pressure. Original turns both options off. Optimized enables background connections and leaves tracing off.
 
 With tracing on, the report keeps 60 memory and event-loop samples, 32 MCP calls and 32 prompt timings. Calls distinguish FoxMCP from other servers. Output sizes are bounded estimates. Message and tool content are omitted.
 
-The desktop client waits for the prompt reply before clearing the draft or releasing attachments. The portable client keeps the upstream Inbox acceptance behavior. Enable `DSH_DESKTOP_DURABLE_PROMPTS` in Startup and performance to wait for confirmation from the built-in JSONL writer. The host may still need to restore a writable session. If the receipt is uncertain, check history before retrying. The same open session can reuse the request ID for unchanged plain text sent in the same mode. Attachments, closing the view and restarting may prevent reuse. This option defaults to off.
+The desktop client waits for the prompt reply before clearing the draft or releasing attachments. The portable client keeps the upstream Inbox acceptance behavior. Enable `DSH_DESKTOP_DURABLE_PROMPTS` in Startup and performance to wait for confirmation from the built-in JSONL writer. The host may still need to restore a writable session. If the receipt is uncertain, check history before retrying. The same open session can reuse the request ID for unchanged plain text sent in the same mode. Attachments, closing the view and restarting may prevent reuse. Original turns this option off and Optimized turns it on.
 
 Only manual trial-branch builds accept an upstream release tag in `trial_upstream_tag` (for example `dsh-v0.4.0-rc.1`). Leaving it blank follows upstream master on trial branches. Trial builds upload artifacts only.
 
 ### Optional performance experiments
 
-Use Startup and performance in the desktop app. The names below identify the flags and `1` means enabled. These settings override inherited values for the managed flags.
+Use Startup and performance in the desktop app. The names below identify the flags and `1` means enabled. The desktop preset and any saved overrides take precedence over inherited values.
 
 - `DSH_DESKTOP_FAST_BOOT=1` reuses available Node loader modules in the desktop host. Plugin activation stays in its original order.
 - `DSH_HISTORY_COOPERATIVE=1` yields more often during history restoration. A single large frame can still block, and total restore time may increase.
 - `DSH_HISTORY_MANAGED=1` shares a budget for idle caches, indexes and read operations within a host. On resume the host yields between validation and replay steps. Older events keep compressed backing for synchronous reads. Set `DSH_HISTORY_BUDGET_MIB` to an integer from 64 to 512 to override the automatic 64–256 MiB budget. Live backing and application memory are additional.
+- `DSH_LAZY_HISTORY` controls read-only browsing for eligible large sessions. On desktop, Original explicitly sets `0`, Optimized explicitly sets `1`, and Custom can override the base preset.
 
-Original turns off the following desktop options. Restore defaults, save and restart to revert. See the [desktop guide](portable/README-desktop.md).
+Original also turns off the remaining desktop options. Restore defaults, save and restart to revert. See the [desktop guide](portable/README-desktop.md).
 
 - `DSH_HISTORY_SLICE=1` scans large frames in slices. With `DSH_HISTORY_MANAGED=1`, eligible frames use one output allocation when the budget permits.
 - `DSH_HISTORY_PAGE_BATCH=1` reuses charged pages within one event-loop turn under managed history and delays background search warmup under pressure.
@@ -142,9 +152,9 @@ Original turns off the following desktop options. Restore defaults, save and res
 2. Run `DeepSeek Harness.exe` (Web UI on port 19387, so it does not clash with the portable build's 3080).
 3. Enter your DeepSeek API key on first use.
 
-**Settings → Startup and performance** sits alongside General in the desktop app. First launch, missing or invalid preferences and Restore defaults select **Original**. This turns off all 19 optional flags and retains portable storage and session write protection. Fast enables the 16 non-diagnostic options. Custom lets you choose a base preset and override individual settings. Save applies on the next full launch. Cancelling a restart keeps the saved changes.
+**Settings → Startup and performance** sits alongside General in the desktop app. The page and read-only preview follow the DSH interface language. If you haven’t chosen a language, DSH uses your system language preferences. First launch, missing or invalid preferences and Restore defaults select **Original**. It turns off all 20 optimization and diagnostic options and retains portable storage and session write protection. **Optimized** enables the 17 optimizations and leaves all 3 diagnostics off. **Custom** lets you choose a base preset and override individual options. Save applies on the next full launch. Cancelling a restart keeps the saved changes.
 
-Close the app completely before using `DSH-Normal.cmd` (`--dsh-normal`) or `DSH-Fast.cmd` (`--dsh-fast`) for a single launch. Run `DeepSeek Harness.exe --dsh-reset-performance` to reset only these preferences after confirmation.
+Close the app completely before using `DSH-Normal.cmd` (`--dsh-normal`) for a one-time Original launch or `DSH-Fast.cmd` (`--dsh-fast`) for a one-time Optimized launch. Existing preferences keep the internal `fast` identifier, so they still work. Run `DeepSeek Harness.exe --dsh-reset-performance` to reset only these preferences after confirmation. Standalone Web and portable hosts do not read desktop performance preferences, even when they share `data/`.
 
 Details (manifest-driven updates, static checks) are in [portable/README-desktop.md](portable/README-desktop.md).
 
