@@ -8,12 +8,33 @@ import { pathToFileURL } from 'node:url'
 import { applyEditsToText, countOccurrences } from './lib/apply-edits.mjs'
 
 const base = 'packages/api/session-controller/src/client/'
-const ui = 'packages/client/ui-conversation/src/client/skeleton/'
+const conversation = 'packages/client/ui-conversation/src/client/'
+const ui = conversation + 'skeleton/'
 const contract = 'packages/api/session-controller/src/types.ts'
 const transport = base + 'transport.ts'
 const snapshot = base + 'contract/snapshot.ts'
 const session = base + 'sessions/session.ts'
 const edit = (file, name, from, ...lines) => ({ file, name, from, to: lines.join('\n') })
+
+// Retain the selected scope without waiting for a preview's replacement journal.
+// The gateway resolves the Agent for commands.list. Skills use a separate session read.
+function catalogBinding(file, source, signal = false) {
+  const args = `source: '${source}'${signal ? ', signal: abort.signal' : ''}`
+  const body = [
+    ...(signal ? ['        abort.signal.throwIfAborted()'] : []),
+    '        const state = reference.binding.session.getSnapshot()',
+  ]
+  return edit(file, `keep ${source} independent of preview reconnects`, [
+    `      return sessions.using(sessionId, { ${args} }, async (reference) => {`,
+    ...body,
+    "        if (state.openState !== 'open') {",
+  ].join('\n'),
+    '      const preview = sessions.binding(sessionId)?.session.getSnapshot().dshOpenHistory !== undefined',
+    `      return sessions.using(sessionId, { ${args}, connection: !preview }, async (reference) => {`,
+    ...body,
+    "        if (state.openState !== 'open' && !(state.openState === 'loading' && state.dshOpenHistory !== undefined)) {")
+}
+
 export const clientEdits = [
   edit(contract, 'pin older page requests', 'export interface SessionPageRequest {',
     'export interface SessionPageRequest {',
@@ -126,8 +147,7 @@ export const clientEdits = [
   edit(session, 'publish restore action', '      openState: this.openState,',
     '      openState: this.openState,',
     '      ...(this.dshPreview ? { dshOpenHistory: this.dshOpenHistory } : {}),'),
-  // Both eager lookups take an Agent parameter. Defer them before the RPC so the
-  // gateway can retain its original access checks and normal activation behavior.
+  // A passive warmup must not request a cold Agent or seed an empty catalog.
   edit('packages/client/ui-commands/src/client/directory.ts', 'separate warmup from demand',
     'export type FetchCommands = (sessionId: SessionId) => Promise<readonly CommandDescriptor[]>',
     'export type FetchCommands = (sessionId: SessionId, demand?: boolean) => Promise<readonly CommandDescriptor[] | undefined>'),
@@ -161,17 +181,18 @@ export const clientEdits = [
   edit('packages/client/ui-commands/src/client/service.ts', 'track command intent',
     '    this.directory = new CommandDirectory(async (sessionId) => {',
     '    this.directory = new CommandDirectory(async (sessionId, demand) => {'),
+  catalogBinding('packages/client/ui-commands/src/client/service.ts', 'commandCatalog'),
+  catalogBinding('packages/client/ui-skill/src/client/index.ts', 'skillCatalog', true),
   edit('packages/client/ui-commands/src/client/service.ts', 'defer agent-backed command catalog',
     '        const result = await ctx.remote.commands.list(sessionId)',
-    '        if (state.dshOpenHistory !== undefined) {',
-    '          if (!demand) return undefined',
-    '          await state.dshOpenHistory()',
-    '          const opened = reference.binding.session.getSnapshot()',
-    "          if (opened.openState !== 'open' || opened.dshOpenHistory !== undefined) {",
-    "            throw opened.openError ?? new Error('Command catalog requires an open session')",
+    '        if (state.dshOpenHistory !== undefined && !demand) return undefined',
+    '        const result = await ctx.remote.commands.list(sessionId)',
+    '        if (result.ok && state.dshOpenHistory !== undefined) {',
+    '          const current = reference.binding.session.getSnapshot()',
+    "          if (current.openState === 'open' && current.dshOpenHistory === state.dshOpenHistory) {",
+    "            void current.dshOpenHistory().catch(error => console.error('[ui-commands] history refresh failed', error))",
     '          }',
-    '        }',
-    '        const result = await ctx.remote.commands.list(sessionId)'),
+    '        }'),
   edit('packages/client/ui-agent-preset/src/client/seat-store.ts', 'defer unrecorded composition',
     '    private readonly staged: AgentPresetStage = { id: undefined, introduce: false },',
     '    private readonly staged: AgentPresetStage = { id: undefined, introduce: false },',
@@ -204,13 +225,22 @@ export const clientEdits = [
     '        stopOpening()',
     '        stop()',
     '        seats.delete(binding)'),
+  ...['zh', 'en', 'ja', 'es', 'fr', 'de', 'ru', 'pt'].map(lang => {
+    const from = `export const ${lang} = {`
+    const notice = lang === 'zh'
+      ? '只读浏览 · 发送消息或使用斜杠命令将恢复会话'
+      : 'Read-only preview · Sending a message or using a slash command restores the session'
+    return edit(conversation + 'locales.ts', `history preview labels (${lang})`, from, from,
+      `  'historyPreview.notice': '${notice}',`,
+      `  'historyPreview.open': '${lang === 'zh' ? '完整打开' : 'Open fully'}',`)
+  }),
   edit(ui + 'ConversationContent.tsx', 'native history action', '      {inputBar}',
     '      {session?.dshOpenHistory !== undefined && (',
     '        <div className={css.historyPreviewFrame}>',
     '          <div className={css.historyPreview} data-dsh-history="tail-v1">',
-    "            <span>{document.documentElement.lang.startsWith('zh') ? '只读浏览 · 发送消息或使用斜杠命令将恢复会话' : 'Browsing history · Sending or using slash commands restores the session'}</span>",
+    "            <span>{t('historyPreview.notice')}</span>",
     '            <button type="button" onClick={() => { void session.dshOpenHistory?.() }}>',
-    "              {document.documentElement.lang.startsWith('zh') ? '完整打开' : 'Open fully'}",
+    "              {t('historyPreview.open')}",
     '            </button>',
     '          </div>',
     '        </div>',
@@ -328,6 +358,9 @@ export function patchClientText(file, raw, { desktop = false } = {}) {
       if (countOccurrences(text, edit.to) !== 1) throw new Error(`partial lazy client patch: ${edit.name}`)
       original = original.replace(edit.to, () => edit.from)
     }
+  }
+  if (file === conversation + 'locales.ts' && /['"`]historyPreview[.](notice|open)['"`]/u.test(original)) {
+    throw new Error(`conflicting history preview labels in ${file}`)
   }
   // Earlier preview markup keeps both upstream anchors. Never insert a second banner over it.
   if (file.startsWith(ui) && original.includes('.historyPreview')) {

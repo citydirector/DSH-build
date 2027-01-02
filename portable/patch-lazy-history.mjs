@@ -135,13 +135,22 @@ export function patchLazyModule(source, kind) {
 export function verifyLazyHistory(read) {
   const controller = read('dsh-api-session-controller/lib/client.js')
   const view = read('dsh-client-ui-conversation/lib/client.js')
-  if (!controller.includes('tail-v1') || !controller.includes('dshOpenHistory') || !view.includes('data-dsh-history')) {
+  if (!controller.includes('tail-v1') || !controller.includes('dshOpenHistory') ||
+    !['data-dsh-history', 'historyPreview.notice', 'historyPreview.open'].every(marker => view.includes(marker))) {
     throw new Error(`${label}: missing compiled preview client`)
   }
   // An eager catalog lookup can force full observation before the first interaction.
   for (const name of ['commands', 'agent-preset', 'skill']) {
-    if (!read(`dsh-client-ui-${name}/lib/client.js`).includes('dshOpenHistory')) {
-      throw new Error(`${label}: missing deferred ${name} lookup`)
+    const client = read(`dsh-client-ui-${name}/lib/client.js`)
+    if (!client.includes('dshOpenHistory')) throw new Error(`${label}: missing deferred ${name} lookup`)
+    if (name === 'agent-preset') continue
+    const source = name === 'commands' ? 'commandCatalog' : 'skillCatalog'
+    const options = client.match(/\bsource\s*:\s*['"`](?:command|skill)Catalog['"`][^{}]*\bconnection\s*:/gu) ?? []
+    if (options.length !== 1 || !options[0].includes(source)) {
+      throw new Error(`${label}: ${name} catalog still depends on the preview journal`)
+    }
+    if (name === 'commands' && !client.includes('[ui-commands] history refresh failed')) {
+      throw new Error(`${label}: missing background history refresh`)
     }
   }
   for (const target of ['host', 'remote-client']) {

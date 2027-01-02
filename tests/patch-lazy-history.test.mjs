@@ -166,8 +166,7 @@ test('all client edits require unique anchors and complete, repeatable installat
 
 test('skill warmup waits for readiness without caching a preview as an empty catalog', async () => {
   const file = 'packages/client/ui-skill/src/client/index.ts'
-  const anchor = clientEdits.find(e => e.file === file).from
-  const warm = patchClientText(file, anchor)
+  const warm = clientEdits.find(e => e.file === file && e.name === 'skip automatic skill reads in history previews').to
   const source = [
     'export function warm(sessions, fetches, fetchCatalog, session) {', warm, '}',
   ].join('\n')
@@ -196,6 +195,28 @@ test('skill warmup waits for readiness without caching a preview as an empty cat
     await new Promise(resolve => setImmediate(resolve))
     assert.deepEqual(calls, mode === 'open' ? [...early, 'id'] : early)
     if (mode === 'preview') assert.equal(fetches.size, 0)
+  }
+})
+
+test('history preview translates both labels through the active conversation locale', async () => {
+  const dir = 'packages/client/ui-conversation/src/client/'
+  const view = patchClientText(dir + 'skeleton/ConversationContent.tsx', '      {inputBar}')
+  assert.doesNotMatch(view, /document[.]documentElement|navigator[.]language/)
+  const keys = [...view.matchAll(/t[(]'([^']+)'[)]/g)].map(match => match[1])
+  assert.deepEqual(keys, ['historyPreview.notice', 'historyPreview.open'])
+  const locales = ['zh', 'en', 'ja', 'es', 'fr', 'de', 'ru', 'pt']
+  const file = dir + 'locales.ts'
+  const raw = locales.map(lang => `export const ${lang} = {}`).join('\n')
+  for (const key of keys) {
+    const collision = raw.replace('zh = {', `zh = { '${key}': 'other' `)
+    assert.throws(() => patchClientText(file, collision), /conflicting history preview labels/)
+  }
+  const source = patchClientText(file, raw)
+  const dict = await import('data:text/javascript,' + encodeURIComponent(source))
+  for (const lang of locales) {
+    const [notice, action] = keys.map(key => dict[lang][key])
+    assert.match(notice, lang === 'zh' ? /只读浏览/u : /read.only/i)
+    assert.equal(action, lang === 'zh' ? '完整打开' : 'Open fully')
   }
 })
 
@@ -251,34 +272,94 @@ async function useEdit(name, wrap) {
   return (await import('data:text/javascript,' + encodeURIComponent(code))).default
 }
 
-test('catalog warming never resolves a preview Agent or caches an empty catalog', async () => {
-  const fetch = await useEdit('defer agent-backed command catalog', code => [
-    'export default async (ctx, session, demand) => {',
-    'const reference = { binding: { session } }, state = session.getSnapshot(), sessionId = 1',
-    code, 'return result', '}',
-  ].join('\n'))
+async function catalogReader(kind) {
+  const retain = clientEdits.find(e => e.name === `keep ${kind}Catalog independent of preview reconnects`).to
+  const command = clientEdits.find(e => e.name === 'defer agent-backed command catalog').to
+  const source = [
+    'export default async (sessions, sessionId, ctx, demand, abort) => {',
+    retain,
+    "throw state.openError ?? Error('not open')", '}',
+    kind === 'command' ? command : 'const result = await ctx.remote.skills.list({ sessionId }, abort.signal)',
+    'if (!result.ok) throw Error(result.error.message)',
+    'return result.value', '})', '}',
+  ].join('\n')
+  return (await import('data:text/javascript,' + encodeURIComponent(source))).default
+}
+
+test('preview catalogs can settle before the replacement journal, with no passive activation', async () => {
+  const command = await catalogReader('command')
+  const skill = await catalogReader('skill')
   const finish = await useEdit('leave unrequested commands cold', code => [
     'export default async function (entry, demand) {',
     'const epoch = entry.epoch, sessionId = 1', code,
     'entry.commands = commands', "entry.state = 'ready'", '}',
   ].join('\n'))
-  const calls = []
-  const ctx = { remote: { commands: { list() { calls.push('list'); return ['plugin'] } } } }
-  let state = { openState: 'open', async dshOpenHistory() { calls.push('restore'); state = { openState: 'open' } } }
-  const session = { getSnapshot: () => state }
-  const directory = { fetchCommands: (_, demand) => fetch(ctx, session, demand), finish }
+  const calls = [], history = Promise.withResolvers()
+  const states = new Map([
+    [1, { openState: 'open', dshOpenHistory() { calls.push('restore'); return history.promise } }],
+    [2, { openState: 'open' }],
+  ])
+  const sessions = {
+    binding: id => ({ session: { getSnapshot: () => states.get(id) } }),
+    async using(id, options, run) {
+      assert.equal(options.connection, id === 2)
+      if (options.connection && id === 1) await history.promise
+      return run({ binding: this.binding(id) })
+    },
+  }
+  let denied = true
+  const ctx = { remote: {
+    commands: { list(id) {
+      calls.push(`commands ${id}`)
+      if (denied) return { ok: false, error: { message: 'denied' } }
+      return { ok: true, value: [`compact ${id}`] }
+    } },
+    skills: { list({ sessionId }, signal) {
+      signal.throwIfAborted()
+      calls.push(`skills ${sessionId}`)
+      return { ok: true, value: [`sample ${sessionId}`] }
+    } },
+  } }
+  const directory = { fetchCommands: (id, demand) => command(sessions, id, ctx, demand), finish }
   const entry = { epoch: 1, commands: ['stale'], state: 'pending' }
   await directory.finish(entry, false)
   assert.equal(entry.state, 'cold')
   assert.deepEqual(entry.commands, [])
   assert.deepEqual(calls, [])
-  await directory.finish(entry, true)
-  assert.deepEqual(calls, ['restore', 'list'])
-  assert.equal(entry.state, 'ready')
-  assert.deepEqual(entry.commands, ['plugin'])
-  state = { openState: 'open', async dshOpenHistory() { state = { openState: 'error', openError: Error('denied') } } }
   await assert.rejects(directory.finish(entry, true), /denied/)
-  assert.deepEqual(calls, ['restore', 'list'])
+  assert.deepEqual(calls, ['commands 1'])
+  denied = false
+  await directory.finish(entry, true)
+  assert.equal(entry.state, 'ready')
+  assert.deepEqual(entry.commands, ['compact 1'])
+  assert.deepEqual(calls, ['commands 1', 'commands 1', 'restore'])
+  states.get(1).openState = 'loading'
+  const abort = new AbortController()
+  assert.deepEqual(await Promise.all([
+    command(sessions, 1, ctx, true), skill(sessions, 1, ctx, true, abort), command(sessions, 2, ctx, true),
+  ]), [['compact 1'], ['sample 1'], ['compact 2']])
+  abort.abort()
+  await assert.rejects(skill(sessions, 1, ctx, true, abort), { name: 'AbortError' })
+  states.set(1, { ...states.get(1), openState: 'error', openError: Error('open failed') })
+  await assert.rejects(command(sessions, 1, ctx, true), /open failed/)
+  await assert.rejects(skill(sessions, 1, ctx, true, new AbortController()), /open failed/)
+  assert.deepEqual(calls.slice(3), ['commands 1', 'skills 1', 'commands 2'])
+  history.resolve()
+})
+
+test('a late command response cannot reopen a replaced preview', async () => {
+  const command = await catalogReader('command')
+  const listing = Promise.withResolvers()
+  let refreshes = 0
+  const preview = () => ({ openState: 'open', dshOpenHistory: async () => { refreshes++ } })
+  let state = preview()
+  const binding = { session: { getSnapshot: () => state } }
+  const sessions = { binding: () => binding, using: (id, options, fn) => fn({ binding }) }
+  const pending = command(sessions, 1, { remote: { commands: { list: () => listing.promise } } }, true)
+  state = preview()
+  listing.resolve({ ok: true, value: ['compact'] })
+  assert.deepEqual(await pending, ['compact'])
+  assert.equal(refreshes, 0)
 })
 
 test('unrecorded presets refresh once on native open and stop with the binding', async () => {
@@ -314,6 +395,16 @@ test('host adapter fails closed on a partial patch and missing or duplicate symb
   assert.throws(() => patchLazyModule(raw + raw, 'query'))
   assert.throws(() => patchLazyModule(patched.replace('dshBrowseHistory', 'drift'), 'query'))
   assert.throws(() => verifyLazyHistory(() => ''), /compiled preview client/)
+})
+
+test('reject compiled clients that only defer warmup but still wait for history', () => {
+  const read = path => path.includes('ui-commands') ? 'dshOpenHistory {source:`commandCatalog`,connection:!preview} [ui-commands] history refresh failed'
+    : path.includes('ui-skill') ? 'dshOpenHistory {source:`skillCatalog`} {connection:true}' : 'dshOpenHistory data-dsh-history tail-v1 historyPreview.notice historyPreview.open'
+  assert.throws(() => verifyLazyHistory(path => read(path).replace('historyPreview.notice', '')), /compiled preview client/)
+  assert.throws(() => verifyLazyHistory(read), /skill catalog still depends/)
+  assert.throws(() => verifyLazyHistory(path => read(path).replace('commandCatalog', 'other')), /commands catalog still depends/)
+  assert.throws(() => verifyLazyHistory(path => read(path).repeat(2)), /commands catalog still depends/)
+  assert.throws(() => verifyLazyHistory(path => read(path).replace('[ui-commands]', '')), /missing background history refresh/)
 })
 
 test('both build pipelines patch before packaging and check the final product', () => {
